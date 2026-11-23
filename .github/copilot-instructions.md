@@ -176,6 +176,20 @@ not copied from their proprietary bundles (repo guardrail on bundle code).
 **Verify:** rebuild, Ctrl+Shift+R, confirm every rail icon renders crisply at
 20px and the active tool shows the blue accent.
 
+### Redo removed drawings from the left rail
+
+**Change:** added a Redo button directly under Undo. Every destructive path —
+Undo, eraser, the hover delete button, and Clear — snapshots the shape list
+before removing anything. Redo restores the newest snapshot (one drawing, or the
+whole list after Clear) and saves it through the normal per-symbol drawing store.
+
+**Files changed:** `src/pane.ts` (`redoStack`, `snapshotShapes`,
+`redoDrawing()`), `src/main.ts` (rail icon + status text), `src/tvpane.ts`
+(inert parity method).
+
+**Verify:** draw a line, erase it, click Redo — it returns and survives reload.
+Repeat with Undo and with Clear. Starting a new drawing clears the redo stack.
+
 ### Fixed-range volume profile — correctness overhaul
 
 **Symptom:** the `volprofile` tool rendered but had real defects: it was

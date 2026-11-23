@@ -372,6 +372,7 @@ export class TVPane {
   setStroke(_color: string, _width: number): void { /* noop */ }
   cancelPendingAnchor(): void { /* noop */ }
   undoDrawing(): "drawing" | "alert" | null { return null; }
+  redoDrawing(): number { return 0; }
   clearDrawings(): number { return 0; }
   setPricePanMode(on: boolean): void { this.pricePan = on; }
   isPricePanMode(): boolean { return this.pricePan; }

@@ -851,6 +851,19 @@ undoBtn.addEventListener("click", () => {
 });
 toolButtonsEl.append(undoBtn);
 
+const redoBtn = document.createElement("button");
+redoBtn.className = "tool-btn";
+redoBtn.title = "redo last removed drawing on the active chart";
+redoBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m15 14 5-5-5-5"/><path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13"/></svg>`;
+redoBtn.addEventListener("click", () => {
+  const p = focusedPane ?? state.panes[0];
+  const restored = p?.redoDrawing() ?? 0;
+  if (restored === 0) setStatus("Nothing to redo on this chart.");
+  else if (restored === 1) setStatus("Restored last drawing.");
+  else setStatus(`Restored ${restored} drawings.`);
+});
+toolButtonsEl.append(redoBtn);
+
 const clearBtn = document.createElement("button");
 clearBtn.className = "tool-btn danger";
 clearBtn.title = "delete every drawing on the active chart";

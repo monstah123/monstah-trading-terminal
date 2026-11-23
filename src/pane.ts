@@ -126,6 +126,8 @@ export class ChartPane {
   private strokeColor = "#2962ff";
   private strokeWidth = 2;
   private shapes: Shape[] = [];
+  /** Snapshots of shapes removed by undo/eraser/clear/delete, newest last. */
+  private redoStack: Shape[][] = [];
   private pending: Anchor[] = [];
   private brushPts: Anchor[] | null = null;
   private brushLastPx: { x: number; y: number } | null = null;
@@ -1962,6 +1964,7 @@ export class ChartPane {
     if (e.button === 0 && this.deleteBtnBounds) {
       const idx = this.shapes.findIndex(s => s.id === this.deleteBtnBounds!.shapeId);
       if (idx >= 0) {
+        this.rememberForRedo();
         this.shapes.splice(idx, 1);
         saveShapes(this.symbol, this.timeframe, this.shapes);
         this.deleteBtnBounds = null;
@@ -2218,6 +2221,7 @@ export class ChartPane {
     if (this.brushPts && this.brushPts.length > 1) {
       const pts = this.brushPts;
       this.shapes.push({ id: newShapeId(), kind: "brush", a: pts[0], pts, color: this.strokeColor, width: this.strokeWidth, createdAt: Date.now() });
+      this.redoStack = [];
       saveShapes(this.symbol, this.timeframe, this.shapes);
     }
     this.brushPts = null;
@@ -2326,6 +2330,7 @@ export class ChartPane {
       const d = this.buildDrawCtx(this.ctx, this.geom);
       for (let i = this.shapes.length - 1; i >= 0; i--) {
         if (hitTest({ x, y }, this.shapes[i], d)) {
+          this.rememberForRedo();
           this.shapes.splice(i, 1);
           saveShapes(this.symbol, this.timeframe, this.shapes);
           this.requestFitAndDraw();
@@ -2366,6 +2371,7 @@ export class ChartPane {
         width: this.strokeWidth,
         createdAt: Date.now(),
       });
+      this.redoStack = [];
       saveShapes(this.symbol, this.timeframe, this.shapes);
       this.cb.onToolDone?.(this.id);
       this.requestFitAndDraw();
@@ -2419,6 +2425,17 @@ export class ChartPane {
     this.requestFitAndDraw();
   }
 
+  /** Deep copy so dragging a restored shape can't mutate the redo snapshot. */
+  private snapshotShapes(): Shape[] {
+    return JSON.parse(JSON.stringify(this.shapes)) as Shape[];
+  }
+
+  /** Save the current drawing list before removing anything from it. */
+  private rememberForRedo(): void {
+    this.redoStack.push(this.snapshotShapes());
+    if (this.redoStack.length > 50) this.redoStack.shift();
+  }
+
   /** Undo the most recent action: a drawing or a price alert. */
   undoDrawing(): "drawing" | "alert" | null {
     const sym = this.symbol.toUpperCase();
@@ -2435,6 +2452,7 @@ export class ChartPane {
       return "alert";
     }
     if (this.shapes.length > 0) {
+      this.rememberForRedo();
       this.shapes.pop();
       saveShapes(this.symbol, this.timeframe, this.shapes);
       this.requestFitAndDraw();
@@ -2443,8 +2461,22 @@ export class ChartPane {
     return null;
   }
 
+  /** Restore the most recently removed drawing(s). Returns how many came back. */
+  redoDrawing(): number {
+    const snapshot = this.redoStack.pop();
+    if (!snapshot) return 0;
+    const before = new Set(this.shapes.map((s) => s.id));
+    const restored = snapshot.filter((s) => !before.has(s.id)).length;
+    this.shapes = snapshot;
+    this.pending = []; this.brushPts = null;
+    saveShapes(this.symbol, this.timeframe, this.shapes);
+    this.requestFitAndDraw();
+    return restored || snapshot.length;
+  }
+
   clearDrawings(): number {
     const n = this.shapes.length;
+    if (n > 0) this.rememberForRedo();
     this.shapes = [];
     this.pending = []; this.brushPts = null;
     saveShapes(this.symbol, this.timeframe, this.shapes);
@@ -2480,6 +2512,7 @@ export class ChartPane {
     this.cb.onMatrixChanged?.(this.id);
     this.updateFsBadge();
     this.shapes = listShapes(s, this.timeframe);
+    this.redoStack = [];
     this.pending = []; this.brushPts = null;
     this.candles = [];
     this.outputs.clear();
