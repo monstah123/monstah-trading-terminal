@@ -166,6 +166,14 @@ export class ChartPane {
     startX: number;           // canvas-relative px at drag start
     orig: Anchor[];           // anchors as they were at drag start
   } | null = null;
+  /** drag-to-move for any other drawing (hline = vertical, vline = horizontal) */
+  private moveDrag: {
+    id: string;
+    axis: "both" | "x" | "y";
+    startT: number;
+    startP: number;
+    orig: Anchor[];
+  } | null = null;
   private lastError: string | null = null;
   private cb: PaneCallbacks;
 
@@ -1954,6 +1962,7 @@ export class ChartPane {
       this.priceDrag = null;
       this.pricePanDrag = null;
       if (this.shapeDrag) { saveShapes(this.symbol, this.timeframe, this.shapes); this.shapeDrag = null; }
+      if (this.moveDrag) { saveShapes(this.symbol, this.timeframe, this.shapes); this.moveDrag = null; }
       this.pending = [];
       this.brushPts = null;
       this.brushLastPx = null;
@@ -1998,6 +2007,14 @@ export class ChartPane {
     const picked = this.pickPositionShape(e);
     if (picked) {
       this.shapeDrag = picked;
+      try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
+      e.preventDefault();
+      return;
+    }
+    // grabbing any other drawing moves it; empty chart space still pans
+    const movable = this.pickMoveShape(e);
+    if (movable) {
+      this.moveDrag = movable;
       try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
       e.preventDefault();
       return;
@@ -2059,6 +2076,58 @@ export class ChartPane {
     return null;
   }
 
+  /** Hit-test an ordinary drawing for drag-to-move (position boxes have their
+   *  own handle-based picker above). Returns the axis the drawing can move on. */
+  private pickMoveShape(e: PointerEvent): {
+    id: string;
+    axis: "both" | "x" | "y";
+    startT: number;
+    startP: number;
+    orig: Anchor[];
+  } | null {
+    const g = this.geom;
+    if (!g) return null;
+    const d = this.buildDrawCtx(this.ctx, g);
+    const rect = this.canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const touch = e.pointerType === "touch" || e.pointerType === "pen";
+    const tol = 16; // fingers need a wider target than the 6px mouse tolerance
+    const distSeg = (px: number, py: number, x1: number, y1: number, x2: number, y2: number): number => {
+      const dx = x2 - x1, dy = y2 - y1;
+      const len = dx * dx + dy * dy;
+      const k = len ? Math.max(0, Math.min(1, ((px - x1) * dx + (py - y1) * dy) / len)) : 0;
+      return Math.hypot(px - (x1 + k * dx), py - (y1 + k * dy));
+    };
+    for (let i = this.shapes.length - 1; i >= 0; i--) {
+      const s = this.shapes[i];
+      if (s.kind === "position") continue; // handled by pickPositionShape
+      const pts = s.pts?.length ? s.pts : [s.a, ...(s.b ? [s.b] : [])];
+      if (!pts.length) continue;
+      const px = pts.map((a) => ({ x: d.timeToX(a.t), y: d.priceToY(a.p) }));
+      let hit = hitTest({ x, y }, s, d);
+      if (!hit && touch) {
+        if (s.kind === "hline") hit = Math.abs(y - px[0].y) <= tol;
+        else if (s.kind === "vline") hit = Math.abs(x - px[0].x) <= tol;
+        else if (px.length === 1) hit = Math.hypot(x - px[0].x, y - px[0].y) <= tol;
+        else {
+          for (let j = 1; j < px.length; j++) {
+            if (distSeg(x, y, px[j - 1].x, px[j - 1].y, px[j].x, px[j].y) <= tol) { hit = true; break; }
+          }
+        }
+      }
+      if (!hit) continue;
+      return {
+        id: s.id,
+        axis: s.kind === "hline" ? "y" : s.kind === "vline" ? "x" : "both",
+        startT: this.timeAtX(x) ?? 0,
+        startP: this.priceAtY(y),
+        orig: pts.map((a) => ({ ...a })),
+      };
+    }
+    return null;
+  }
+
   private onPointerMove = (e: PointerEvent): void => {
     if (this.pointers.has(e.pointerId)) this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (this.pinch && this.pointers.size >= 2) {
@@ -2071,6 +2140,7 @@ export class ChartPane {
     }
     const rect = this.canvas.getBoundingClientRect();
     this.crosshair = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    let hoveredKind: ToolId | null = null;
 
     // Track hovered shape for delete button (only in cursor mode)
     if (this.drawTool === "cross" && this.geom) {
@@ -2097,15 +2167,23 @@ export class ChartPane {
           hitId = s.id;
           if (overBtn) {
             hitBtnBounds = { x: btnX, y: btnY, w: btnSize, h: btnSize, shapeId: s.id };
+          } else {
+            hoveredKind = s.kind;
           }
           break;
         }
       }
       this.hoveredShapeId = hitId;
       this.deleteBtnBounds = hitBtnBounds;
-      // Update cursor: pointer over delete button, otherwise default/grab
+      // Update cursor: pointer over delete button, move/size over a drawing
       if (hitBtnBounds) {
         this.canvas.style.cursor = "pointer";
+      } else if (hoveredKind === "hline") {
+        this.canvas.style.cursor = "ns-resize";
+      } else if (hoveredKind === "vline") {
+        this.canvas.style.cursor = "ew-resize";
+      } else if (hitId) {
+        this.canvas.style.cursor = "move";
       } else if (this.pricePanMode) {
         this.canvas.style.cursor = "grab";
       } else {
@@ -2113,6 +2191,24 @@ export class ChartPane {
       }
     }
 
+    if (this.moveDrag) {
+      this.hoveredShapeId = null;
+      this.deleteBtnBounds = null;
+      this.canvas.style.cursor = "grabbing";
+      const md = this.moveDrag;
+      const idx = this.shapes.findIndex((s) => s.id === md.id);
+      if (idx >= 0 && this.crosshair.x !== null && this.crosshair.y !== null) {
+        const t1 = this.timeAtX(this.crosshair.x);
+        const dt = md.axis === "y" || t1 === null ? 0 : t1 - md.startT;
+        const dp = md.axis === "x" ? 0 : this.priceAtY(this.crosshair.y) - md.startP;
+        const s = this.shapes[idx];
+        s.pts = md.orig.map((a) => ({ t: a.t + dt, p: a.p + dp }));
+        s.a = { ...s.pts[0] };
+        if (s.b && s.pts[1]) s.b = { ...s.pts[1] };
+      }
+      this.requestFitAndDraw();
+      return;
+    }
     if (this.brushPts) {
       this.hoveredShapeId = null;
       this.deleteBtnBounds = null;
@@ -2190,9 +2286,14 @@ export class ChartPane {
     }
     if (this.drawTool === "cross") {
       const hover = this.pickPositionShape(e);
-      this.canvas.style.cursor = hover
-        ? (hover.kind === "move" ? "move" : hover.kind === "extend" ? "ew-resize" : "ns-resize")
-        : this.overPriceAxis(e.clientX) ? "ns-resize" : (this.pricePanMode ? "grab" : "default");
+      if (hover) {
+        this.canvas.style.cursor = hover.kind === "move" ? "move"
+          : hover.kind === "extend" ? "ew-resize" : "ns-resize";
+      } else if (this.overPriceAxis(e.clientX)) {
+        this.canvas.style.cursor = "ns-resize";
+      } else if (!hoveredKind && !this.deleteBtnBounds) {
+        this.canvas.style.cursor = this.pricePanMode ? "grab" : "default";
+      }
     }
     if (this.drawTool === "cross" && this.dragStartX !== null) {
       const dx = e.clientX - this.dragStartX;
@@ -2233,6 +2334,10 @@ export class ChartPane {
       saveShapes(this.symbol, this.timeframe, this.shapes);
       this.shapeDrag = null;
     }
+    if (this.moveDrag) {
+      saveShapes(this.symbol, this.timeframe, this.shapes);
+      this.moveDrag = null;
+    }
     this.requestFitAndDraw();
   };
 
@@ -2246,6 +2351,7 @@ export class ChartPane {
     this.priceDrag = null;
     this.pricePanDrag = null;
     if (this.shapeDrag) { saveShapes(this.symbol, this.timeframe, this.shapes); this.shapeDrag = null; }
+    if (this.moveDrag) { saveShapes(this.symbol, this.timeframe, this.shapes); this.moveDrag = null; }
     this.requestFitAndDraw();
   };
 

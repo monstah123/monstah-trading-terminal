@@ -5,6 +5,8 @@
 //       ↓ server-side fetch to Yahoo Finance v8, returned as CORS-able JSON
 //   /api/ff-calendar?week=this|next
 //       ↓ server-side fetch to Forex Factory's public weekly calendar JSON
+//   /api/tv-calendar?from=ISO&to=ISO
+//       ↓ server-side fetch to TradingView's calendar for past/future weeks
 //
 // Why a proxy: Yahoo Finance's public chart endpoint doesn't send
 // Access-Control-Allow-Origin for arbitrary origins, and the whole
@@ -280,6 +282,56 @@ async function handleFfCalendar(url, res) {
   }
 }
 
+// Forex Factory's public JSON only covers the current week (next week is
+// published late). TradingView's calendar answers arbitrary date ranges, which
+// is what powers previous weeks/months in the bottom drawer. Requires the
+// browser origin/referer headers or its CDN returns 403.
+const TV_CAL_URL = "https://economic-calendar.tradingview.com/events";
+const tvCache = new Map(); // from|to -> { at, body }
+
+async function handleTvCalendar(url, res) {
+  const from = new Date(url.searchParams.get("from") || "");
+  const to = new Date(url.searchParams.get("to") || "");
+  const span = to.getTime() - from.getTime();
+  if (!Number.isFinite(span) || span <= 0 || span > 62 * 86_400_000) {
+    res.writeHead(400, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ error: "invalid calendar range (max 62 days)" }));
+    return;
+  }
+  const fromIso = from.toISOString(), toIso = to.toISOString();
+  const key = `${fromIso}|${toIso}`;
+  const hit = tvCache.get(key);
+  if (hit && Date.now() - hit.at < FF_TTL_MS) {
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
+    res.end(hit.body);
+    return;
+  }
+  try {
+    const target = `${TV_CAL_URL}?${new URLSearchParams({
+      from: fromIso, to: toIso, countries: "US,EU,GB,JP,AU,CA,CH,NZ,CN",
+    })}`;
+    const r = await fetch(target, {
+      headers: {
+        "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        accept: "application/json",
+        origin: "https://www.tradingview.com",
+        referer: "https://www.tradingview.com/",
+      },
+      redirect: "follow",
+    });
+    const body = await r.text();
+    if (!r.ok) throw new Error(`upstream ${r.status}`);
+    const parsed = JSON.parse(body); // reject HTML error pages before caching
+    if (!Array.isArray(parsed.result)) throw new Error("calendar result was not a list");
+    tvCache.set(key, { at: Date.now(), body });
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
+    res.end(body);
+  } catch (err) {
+    res.writeHead(502, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ error: "calendar history fetch failed", detail: String(err).slice(0, 200) }));
+  }
+}
+
 const server = http.createServer((req, res) => {
   void (async () => {
     try {
@@ -294,6 +346,10 @@ const server = http.createServer((req, res) => {
       }
       if (url.pathname === "/api/ff-calendar" && req.method === "GET") {
         await handleFfCalendar(url, res);
+        return;
+      }
+      if (url.pathname === "/api/tv-calendar" && req.method === "GET") {
+        await handleTvCalendar(url, res);
         return;
       }
       if (url.pathname.startsWith("/api/ib/") && req.method === "GET") {

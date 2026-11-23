@@ -595,7 +595,32 @@ footer kbd {
 }
 .ff-title { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text); }
 .ff-title small { margin-left: 5px; font-size: 9px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--muted); }
-.ff-week { display: flex; gap: 2px; margin-left: auto; }
+.ff-week { display: flex; align-items: center; gap: 2px; }
+.ff-tabs { margin-left: auto; }
+.ff-nav-btn {
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: none;
+  color: var(--muted-2);
+  font-size: 12px;
+  line-height: 1;
+}
+.ff-nav-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); border-color: var(--accent); }
+.ff-range {
+  min-width: 132px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--input-bg);
+  color: var(--text-dim);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+.ff-range:hover { color: var(--accent); border-color: var(--accent); }
 .ff-tab {
   padding: 3px 7px;
   border: 1px solid transparent;

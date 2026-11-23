@@ -253,22 +253,67 @@ one click away.
 
 **Files changed:** `bin/serve.js`, `src/forexfactory.ts` (new), `src/main.ts`,
 `index.html`, `styles.css`
-- `/api/ff-calendar?week=this|next` proxies
-  `nfs.faireconomy.media/ff_calendar_{this,next}week.json` server-side (no CORS,
-  no third-party relay) and caches each week for 5 minutes. The next-week file
-  is published late, so an upstream 404 is returned as `[]` instead of making
-  the widget look broken.
+- `/api/ff-calendar?week=this` proxies
+  `nfs.faireconomy.media/ff_calendar_thisweek.json` server-side (no CORS, no
+  third-party relay) and caches it for 5 minutes.
 - Status bar gets a `📅 Forex Factory` button; the gold badge shows the next
   high/medium event (`USD 11:00 · Medium`) and refreshes even while the drawer
   is closed.
-- Drawer docks above the status bar: This week / Next week tabs, refresh,
-  currency and impact filters, sticky day headers, local-time stamps, and
-  actual/forecast/previous columns (actual in gold). Past rows dim. Mobile
-  becomes a bottom sheet with the value columns hidden.
+- Drawer docks above the status bar with currency and impact filters, sticky
+  day headers, local-time stamps, and actual/forecast/previous columns (actual
+  in gold). Past rows dim. Mobile becomes a bottom sheet with the value columns
+  hidden.
 - All DOM is built with `createElement`, so feed titles can never inject HTML.
   Escape, the × button, and outside clicks close it.
 
 **Verify:** open the drawer on localhost:8080 — 75 events for the current week
-render under day headers; High filter narrows to 5 and USD to 24; Next week
-shows "not published yet" rather than an error; close/Escape works.
+render under day headers; High filter narrows to 5 and USD to 24; close/Escape
+works.
+
+### Economic calendar: browse previous weeks and months
+
+**Request:** the calendar only had This/Next week — add Last week and arbitrary
+earlier weeks/months.
+
+**Files changed:** `bin/serve.js`, `src/forexfactory.ts`, `styles.css`
+- Forex Factory publishes no historical JSON and its calendar page returns a
+  Cloudflare 403 to servers. New `/api/tv-calendar?from=ISO&to=ISO` proxies
+  TradingView's public calendar (needs `origin`/`referer` headers), validates
+  the span (max 62 days), and caches each range for 5 minutes.
+- Drawer now has a week range label plus `« ‹ range › »`: one tap steps a week,
+  `«`/`»` step four weeks (a month), and the range label jumps home. Last /
+  This / Next tabs remain for quick jumps. Each week is cached client-side by
+  local Sunday date; a generation counter discards stale responses.
+- Current week still uses the original Forex Factory feed, so nothing about the
+  verified view changed. Every other week (including Next week, whose FF file
+  is published late) uses TradingView; the header note names the source.
+- TradingView rows map `currency` → the currency filter, `importance`
+  (1/0/-1) → High/Medium/Low, and numeric values + `unit` → the A/F/P columns.
+
+**Verify:** Last week shows 284 events from TradingView; two `«` taps from there
+reach September with 172 events; USD+High filters both; the range label returns
+to 75 FF events; Next week now shows 245 events instead of "not published".
+
+### Drag existing drawings to reposition them
+
+**Request:** drag a horizontal line up/down on the chart without breaking the
+existing drawing tools.
+
+**Files changed:** `src/pane.ts`
+- `pickMoveShape()` hit-tests ordinary drawings in cursor mode (topmost first).
+  Touch/pen get a 16px proximity target; mouse uses the existing 6px hit test.
+  `hline` moves only on the price axis, `vline` only on the time axis, everything
+  else (trend, rect, fib, brush, text, volume profile…) moves on both.
+- The drag offsets all anchors by the pointer's time/price delta from the
+  original snapshot, keeps `a`/`b` and `pts` in sync, saves on pointer-up /
+  pointer-leave, and cancels on two-finger pinch. Empty chart space still pans.
+- Cursor feedback: `ns-resize` on horizontal lines, `ew-resize` on vertical
+  lines, `move` on other drawings, `grabbing` while dragging. Position boxes
+  keep their existing entry/stop/target/extend handles.
+- Moving does not push a redo snapshot — undo still removes the drawing, and a
+  restored drawing keeps its moved position.
+
+**Verify:** draw a hline, drag it 100px down → only `p` changes; reload → new
+price persists. Drag a trend line diagonally → both anchors move by the same
+time/price delta. Undo/redo, eraser and hover × still work; zero console errors.
 
