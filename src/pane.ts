@@ -1238,6 +1238,15 @@ export class ChartPane {
     // Bottom label (slightly above price bottom edge)
     ctx.fillText(fmtPrice(lo), right - 10, priceBot - 10);
 
+    // Fixed Range Volume Profile sits behind the candles, like TradingView
+    for (const id of this.activeIds) {
+      const def = indicatorById.get(id);
+      const out = this.outputs.get(id);
+      if (def?.id === "volprofile" && out?.profile) {
+        this.drawVolumeProfile(ctx, out.profile, top, priceBot, left, right, yOf);
+      }
+    }
+
     // candles
     const bodyW = Math.max(2, step * 0.72);
     for (let i = 0; i < slice.length; i++) {
@@ -1295,37 +1304,6 @@ export class ChartPane {
           if (y < top || y > priceBot) continue;
           ctx.strokeStyle = lv.color ?? P.oscGuide;
           ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
-        }
-        ctx.restore();
-      }
-      // Fixed Range Volume Profile — horizontal bars on the right
-      if (def.id === "volprofile" && out.profile) {
-        const prof = out.profile;
-        const barH = (priceBot - top) / prof.profiles.length;
-        const maxBarW = right - left;
-        ctx.save();
-        ctx.globalAlpha = 0.7;
-        for (const p of prof.profiles) {
-          if (p.width <= 0) continue;
-          const y = yOf(p.price);
-          if (y < top || y > priceBot) continue;
-          const w = p.width * maxBarW;
-          const xStart = right - w;
-          ctx.fillStyle = prof.barColor;
-          ctx.fillRect(xStart, y - barH / 2, w, barH);
-        }
-        // POC (Point of Control) line
-        if (prof.showPoc && prof.profiles.length) {
-          let poc = prof.profiles[0];
-          for (const p of prof.profiles) if (p.volume > poc.volume) poc = p;
-          const pocY = yOf(poc.price);
-          if (pocY >= top && pocY <= priceBot) {
-            ctx.strokeStyle = prof.pocColor;
-            ctx.lineWidth = 1.5;
-            ctx.setLineDash([3, 3]);
-            ctx.beginPath(); ctx.moveTo(left, pocY); ctx.lineTo(right, pocY); ctx.stroke();
-            ctx.setLineDash([]);
-          }
         }
         ctx.restore();
       }
@@ -1555,6 +1533,96 @@ export class ChartPane {
   }
 
   // ─── indicator rendering helpers ───────────────────────────────────
+  /**
+   * Fixed Range Volume Profile, styled after TradingView: a muted histogram box,
+   * up/down volume rows (brighter inside the value area), and POC/VAH/VAL lines
+   * with price-axis tags. Drawn before the candles so price stays readable.
+   */
+  private drawVolumeProfile(
+    ctx: CanvasRenderingContext2D,
+    prof: NonNullable<IndicatorOutput["profile"]>,
+    top: number, priceBot: number, left: number, right: number,
+    yOf: (v: number) => number,
+  ): void {
+    const P = this.matrixMode ? matrixPalette() : palette();
+    const boxW = right - left;
+    if (boxW <= 2 || priceBot <= top || !prof.rows.length) return;
+    const maxBarW = boxW * Math.min(1, Math.max(0, prof.width));
+    if (maxBarW <= 0) return;
+    const rightAligned = prof.placeRight;
+    const anchor = rightAligned ? right : left;
+    const boxX = rightAligned ? right - maxBarW : left;
+    const fmtVol = (v: number) =>
+      v >= 1e6 ? `${(v / 1e6).toFixed(1)}M` : v >= 1e3 ? `${(v / 1e3).toFixed(1)}K` : `${Math.round(v)}`;
+
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, boxW, priceBot - top);
+    ctx.clip();
+
+    ctx.fillStyle = prof.boxColor;
+    ctx.fillRect(boxX, top, maxBarW, priceBot - top);
+
+    if (prof.showVa) {
+      const yVah = yOf(Math.min(prof.hi, prof.vah));
+      const yVal = yOf(Math.max(prof.lo, prof.val));
+      if (yVal > top && yVah < priceBot) {
+        ctx.fillStyle = "rgba(125,138,158,0.07)";
+        ctx.fillRect(left, yVah, boxW, yVal - yVah);
+      }
+    }
+
+    for (const row of prof.rows) {
+      if (row.total <= 0) continue;
+      const y1 = yOf(Math.min(prof.hi, row.price + prof.step / 2));
+      const y2 = yOf(Math.max(prof.lo, row.price - prof.step / 2));
+      if (y2 < top || y1 > priceBot) continue;
+      const h = Math.max(1, y2 - y1 - 0.6);
+      const w = (row.total / prof.maxVol) * maxBarW;
+      if (w < 0.5) continue;
+      const upW = (row.up / row.total) * w;
+      const downW = w - upW;
+      ctx.fillStyle = row.inVa ? prof.vaUpColor : prof.upColor;
+      ctx.fillRect(rightAligned ? anchor - downW - upW : anchor, y1, upW, h);
+      ctx.fillStyle = row.inVa ? prof.vaDownColor : prof.downColor;
+      ctx.fillRect(rightAligned ? anchor - downW : anchor + upW, y1, downW, h);
+      if (prof.showValues && w > 34) {
+        ctx.font = FONT_DIM;
+        ctx.textBaseline = "middle";
+        ctx.textAlign = rightAligned ? "left" : "right";
+        ctx.fillStyle = prof.valueColor;
+        ctx.fillText(fmtVol(row.total), rightAligned ? boxX + 3 : boxX + maxBarW - 3, y1 + h / 2);
+      }
+    }
+    ctx.restore();
+
+    // Levels and their price-axis tags live outside the price-area clip.
+    const level = (price: number, label: string, color: string, dash: number[]) => {
+      const y = yOf(price);
+      if (y < top || y > priceBot) return;
+      ctx.save();
+      ctx.setLineDash(dash);
+      ctx.lineWidth = 1;
+      ctx.strokeStyle = color;
+      ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.font = FONT_DIM;
+      ctx.textBaseline = "middle";
+      ctx.textAlign = "left";
+      const tw = ctx.measureText(label).width + 8;
+      ctx.fillStyle = P.priceTagBg;
+      ctx.fillRect(right + 2, y - 8, tw, 16);
+      ctx.fillStyle = color;
+      ctx.fillText(label, right + 6, y);
+      ctx.restore();
+    };
+    if (prof.showVa) {
+      level(prof.vah, "VAH", prof.lineColor, [2, 3]);
+      level(prof.val, "VAL", prof.lineColor, [2, 3]);
+    }
+    if (prof.showPoc) level(prof.poc, "POC", prof.pocColor, []);
+  }
+
   private fillBand(
     ctx: CanvasRenderingContext2D,
     band: { upper: Series; lower: Series; color: string },

@@ -978,7 +978,8 @@ body.matrix-mode #watchlist .wl-add input:focus { outline: 1px solid #00ff66; }
   align-items: center;
   gap: 4px;
   min-height: 20px;
-  padding: 2px 6px;
+  /* keep the first chip clear of the floating drawing rail on the left */
+  padding: 2px 6px 2px 16px;
   background: var(--pane-head);
   border-bottom: 1px solid var(--border);
   overflow-x: auto;

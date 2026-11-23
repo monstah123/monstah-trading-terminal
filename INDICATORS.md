@@ -55,7 +55,7 @@ Older `v1` arrays of ids are loaded automatically and migrated on next save.
 | 18 | McGinley Dynamic | 14 |
 | 19 | Pivot Points Standard | P / R1 / S1 / R2 / S2 |
 | 20 | Moving Average Ribbon | SMA 10/20/30/40 |
-| 21 | Fixed Range Volume Profile | 24 rows, 35% width, POC on |
+| 21 | Fixed Range Volume Profile | 24 rows, 35% width, 70% value area, POC/VAH/VAL on |
 
 ## Oscillators (30)
 
@@ -91,6 +91,16 @@ Older `v1` arrays of ids are loaded automatically and migrated on next save.
 | 49 | Klinger Oscillator | 34, 55, 13 |
 | 50 | Elder Ray Index | 13 |
 | 51 | Coppock Curve | 10, 11, 14 |
+
+## Fixed Range Volume Profile
+
+The profile is a TradingView-style horizontal histogram drawn behind the
+candles. Each row splits volume into **up** (green) and **down** (red) based on
+bar direction; the brightest rows are the **value area**, and the POC / VAH /
+VAL lines are labelled on the price axis. All of it is editable from the ⚙
+panel: row count, histogram width, range length, value area %, the four
+volume colors, histogram box, line colors, value labels, and left/right
+alignment.
 
 ## Defaults
 

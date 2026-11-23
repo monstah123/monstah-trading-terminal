@@ -48,16 +48,30 @@ export interface IndicatorOutput {
   range?: [number, number];
   /** draw a zero line when the scale straddles zero */
   zero?: boolean;
-  /** Volume Profile data (horizontal histogram on price axis) */
+  /** Volume Profile data (up/down histogram with value area, like TradingView) */
   profile?: {
-    profiles: { price: number; volume: number; width: number }[];
+    rows: { price: number; up: number; down: number; total: number; inVa: boolean }[];
     hi: number;
     lo: number;
-    maxVol: number;
     step: number;
-    barColor: string;
+    maxVol: number;
+    poc: number;
+    vah: number;
+    val: number;
+    vaPercent: number;
+    width: number;
+    placeRight: boolean;
+    upColor: string;
+    downColor: string;
+    vaUpColor: string;
+    vaDownColor: string;
+    boxColor: string;
+    lineColor: string;
     pocColor: string;
+    valueColor: string;
+    showVa: boolean;
     showPoc: boolean;
+    showValues: boolean;
   };
 }
 
@@ -1294,50 +1308,92 @@ const OSCILLATORS: IndicatorDef[] = [
     id: "volprofile", name: "Fixed Range Volume Profile", short: "Vol Profile", category: "Volume", kind: "overlay",
     params: [
       numParam("rows", "Profile Rows", 24, 5, 120),
-      numParam("barWidth", "Bar Width (%)", 35, 5, 90),
+      numParam("barWidth", "Width (% of chart)", 35, 5, 90),
       numParam("bars", "Range Bars (0 = all)", 0, 0, 5000),
-      colorParam("barColor", "Profile Color", "rgba(41,98,255,0.55)"),
-      colorParam("pocColor", "POC Color", "#2962ff"),
+      numParam("vaPercent", "Value Area (%)", 70, 10, 100),
+      colorParam("upColor", "Up Volume (outside VA)", "rgba(8,153,129,0.32)"),
+      colorParam("downColor", "Down Volume (outside VA)", "rgba(242,54,69,0.32)"),
+      colorParam("vaUpColor", "Up Volume (inside VA)", "rgba(8,153,129,0.80)"),
+      colorParam("vaDownColor", "Down Volume (inside VA)", "rgba(242,54,69,0.80)"),
+      colorParam("boxColor", "Histogram Box", "rgba(125,138,158,0.045)"),
+      colorParam("lineColor", "VAH / VAL Color", "#787b86"),
+      colorParam("pocColor", "POC Color", "#d1d4dc"),
+      colorParam("valueColor", "Value Text Color", "#b2b5be"),
+      boolParam("showVa", "Show Value Area", true),
       boolParam("showPoc", "Show POC Line", true),
+      boolParam("showValues", "Show Volume Values", false),
+      boolParam("placeRight", "Align to Right Side", true),
     ],
     compute: (c, p) => {
       if (c.length === 0) return { plots: [], bands: [] };
       const bars = pvNum(p, "bars", 0);
       const source = bars > 0 && bars < c.length ? c.slice(c.length - bars) : c;
-      const vals = source.map((x) => ({ h: x.h, l: x.l, c: x.c, v: x.v }));
-      const hi = Math.max(...vals.map((x) => x.h));
-      const lo = Math.min(...vals.map((x) => x.l));
+      const hi = Math.max(...source.map((x) => x.h));
+      const lo = Math.min(...source.map((x) => x.l));
       const bins = Math.max(2, Math.round(pvNum(p, "rows", 24)));
-      const barWidth = pvNum(p, "barWidth", 35) / 100;
-      const barColor = pvStr(p, "barColor", "rgba(41,98,255,0.55)");
-      const pocColor = pvStr(p, "pocColor", "#2962ff");
-      const showPoc = pvBool(p, "showPoc", true);
-      const step = (hi - lo) / bins;
-      const volAt: number[] = new Array(bins).fill(0);
-      for (const b of vals) {
+      const step = (hi - lo) / bins || 1;
+      // Up/down volume follows price direction inside each bar (close >= open).
+      const upAt = new Array<number>(bins).fill(0);
+      const downAt = new Array<number>(bins).fill(0);
+      for (const b of source) {
         const top = Math.min(bins - 1, Math.floor((b.h - lo) / step));
         const bot = Math.max(0, Math.floor((b.l - lo) / step));
         const share = 1 / Math.max(1, top - bot + 1);
-        for (let i = bot; i <= top; i++) volAt[i] += b.v * share;
+        const isUp = b.c >= b.o;
+        for (let i = bot; i <= top; i++) {
+          if (isUp) upAt[i] += b.v * share;
+          else downAt[i] += b.v * share;
+        }
       }
-      const maxVol = Math.max(...volAt);
-      const profiles: { price: number; volume: number; width: number }[] = [];
-      for (let i = 0; i < bins; i++) {
-        const price = lo + (i + 0.5) * step;
-        const width = maxVol > 0 ? (volAt[i] / maxVol) * barWidth : 0;
-        profiles.push({ price, volume: volAt[i], width });
+      const totalAt = upAt.map((u, i) => u + downAt[i]);
+      const maxVol = Math.max(...totalAt, 1);
+      // POC is the highest-volume row; the value area grows out of it one row at
+      // a time, always taking the larger adjacent row (ties: closer, then above).
+      let pocIdx = 0;
+      for (let i = 1; i < bins; i++) if (totalAt[i] > totalAt[pocIdx]) pocIdx = i;
+      const vaPercent = Math.min(100, Math.max(1, pvNum(p, "vaPercent", 70)));
+      const target = (totalAt.reduce((a, v) => a + v, 0) * vaPercent) / 100;
+      let vaLo = pocIdx, vaHi = pocIdx, acc = totalAt[pocIdx];
+      while (vaLo > 0 || vaHi < bins - 1) {
+        const above = vaHi + 1 < bins ? totalAt[vaHi + 1] : -1;
+        const below = vaLo > 0 ? totalAt[vaLo - 1] : -1;
+        if (above < 0 && below < 0) break;
+        const takeAbove = above >= below;
+        const next = takeAbove ? above : below;
+        if (acc + next > target) break;
+        acc += next;
+        if (takeAbove) vaHi++; else vaLo--;
       }
-      const plots = profiles.map((p) => ({
-        key: `vp-${p.price.toFixed(2)}`,
-        label: "",
-        color: barColor,
-        width: 1,
-        values: new Array(c.length).fill(p.price),
+      const rows = upAt.map((up, i) => ({
+        price: lo + (i + 0.5) * step,
+        up,
+        down: downAt[i],
+        total: totalAt[i],
+        inVa: i >= vaLo && i <= vaHi,
       }));
       return {
-        plots,
-        profile: { profiles, hi, lo, maxVol, step, barColor, pocColor, showPoc },
-        range: [lo, hi], label: "Vol Profile",
+        // No plots: a plot would stroke a full-width horizontal line per row.
+        plots: [],
+        profile: {
+          rows, hi, lo, step, maxVol, poc: rows[pocIdx].price,
+          vah: Math.min(hi, lo + (vaHi + 1) * step),
+          val: Math.max(lo, lo + vaLo * step),
+          vaPercent,
+          width: pvNum(p, "barWidth", 35) / 100,
+          placeRight: pvBool(p, "placeRight", true),
+          upColor: pvStr(p, "upColor", "rgba(8,153,129,0.32)"),
+          downColor: pvStr(p, "downColor", "rgba(242,54,69,0.32)"),
+          vaUpColor: pvStr(p, "vaUpColor", "rgba(8,153,129,0.80)"),
+          vaDownColor: pvStr(p, "vaDownColor", "rgba(242,54,69,0.80)"),
+          boxColor: pvStr(p, "boxColor", "rgba(125,138,158,0.045)"),
+          lineColor: pvStr(p, "lineColor", "#787b86"),
+          pocColor: pvStr(p, "pocColor", "#d1d4dc"),
+          valueColor: pvStr(p, "valueColor", "#b2b5be"),
+          showVa: pvBool(p, "showVa", true),
+          showPoc: pvBool(p, "showPoc", true),
+          showValues: pvBool(p, "showValues", false),
+        },
+        range: [lo, hi], label: `VP ${bins} · ${vaPercent}%`,
       };
     },
   },
