@@ -5,9 +5,10 @@
 //   interactive: wheel-zoom, drag-pan, resize-aware
 // ────────────────────────────────────────────────────────────────────
 
-import type { Candle, OscillatorMode, PaneKind, Timeframe } from "./types.js";
+import type { Candle, PaneKind, Timeframe } from "./types.js";
 import { MAX_BARS, YAHOO_POLL_MS } from "./constants.js";
-import { computeAll } from "./indicators.js";
+import { INDICATOR_DEFS, INDICATOR_CATEGORIES, indicatorById, DEFAULT_INDICATORS, defaultParams } from "./indicatorlib.js";
+import type { IndicatorDef, IndicatorOutput, IndParams, IndParamValue, Series } from "./indicatorlib.js";
 import { loadHistory, loadYahooRefresh, loadIbCandles, loadIbHistory, isBinanceSymbol, openBinanceKlineStream } from "./feed.js";
 import { listShapes, saveShapes, hitTest, drawShape, newShapeId, CLICK_COUNT, DRAG_TOOLS } from "./drawtools.js";
 import { palette, matrixPalette, isMatrixSymbol, setMatrixSymbol } from "./theme.js";
@@ -46,7 +47,6 @@ export class ChartPane {
   readonly kind = "native" as const;
   symbol: string;
   timeframe: Timeframe;
-  oscMode: OscillatorMode = "rsi";
   /** render this pane with the neon-green Matrix palette (same native data) */
   matrixMode = false;
 
@@ -66,7 +66,17 @@ export class ChartPane {
   private hscrollInput!: HTMLInputElement;
 
   private candles: Candle[] = [];
-  private indicator: ReturnType<typeof computeAll> | null = null;
+  /** ids of the indicators this pane is currently showing (order = draw order) */
+  private activeIds: string[] = [];
+  /** computed output per active indicator id */
+  private outputs = new Map<string, IndicatorOutput>();
+  private indBtn!: HTMLButtonElement;
+  private legendEl!: HTMLElement;
+  private indPanel: HTMLElement | null = null;
+  private indSearch: HTMLInputElement | null = null;
+  /** user-edited parameter values per active indicator id */
+  private paramsById = new Map<string, IndParams>();
+  private indSettings: HTMLElement | null = null;
   private visibleBars = DEFAULT_VISIBLE_BARS;
   /** zoom to apply when (re)loading a symbol/timeframe — adapted to bar count */
   private defaultVisibleBars = DEFAULT_VISIBLE_BARS;
@@ -129,7 +139,11 @@ export class ChartPane {
     this.id = id; this.symbol = symbol; this.timeframe = timeframe; this.cb = cb;
     this.matrixMode = isMatrixSymbol(symbol);
     this.shapes = listShapes(symbol, timeframe);
+    const indState = this.readIndicatorState();
+    this.activeIds = indState.ids;
+    this.paramsById = indState.params;
     this.buildDom();
+    this.renderLegend();
     this.requestFitAndDraw();
     this.countdownTimer = window.setInterval(() => this.updateCountdown(), 1000);
   }
@@ -168,10 +182,16 @@ export class ChartPane {
     wlBtn.addEventListener("click", () => this.cb.onToggleWatchlist?.());
     this.wlBtn = wlBtn;
 
-    const oscBtn = document.createElement("button");
-    oscBtn.textContent = "OSC";
-    oscBtn.title = "cycle oscillator RSI → MACD → off";
-    oscBtn.addEventListener("click", () => this.toggleOscillator());
+    const indBtn = document.createElement("button");
+    indBtn.textContent = "ƒx Ind";
+    indBtn.className = "kind-btn ind-btn";
+    indBtn.title = "add / remove / edit indicators (51 built-in)";
+    indBtn.setAttribute("aria-label", "add or remove indicators");
+    indBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.toggleIndicatorPanel();
+    });
+    this.indBtn = indBtn;
 
     const tvBtn = document.createElement("button");
     tvBtn.textContent = "TV";
@@ -209,8 +229,14 @@ export class ChartPane {
     rm.title = "remove pane";
     rm.addEventListener("click", () => this.remove());
 
-    this.headerEl.append(sym, this.tfSelect, this.wlBtn, oscBtn, tvBtn, matrixBtn, this.priceEl, this.countdownEl, expand, rm);
+    this.headerEl.append(sym, this.tfSelect, this.wlBtn, indBtn, tvBtn, matrixBtn, this.priceEl, this.countdownEl, expand, rm);
     this.wrap.append(this.headerEl);
+
+    // active-indicator legend (chips with a remove ×) — hidden when none
+    this.legendEl = document.createElement("div");
+    this.legendEl.className = "ind-legend";
+    this.legendEl.setAttribute("aria-label", "active indicators");
+    this.wrap.append(this.legendEl);
 
     this.canvas = document.createElement("canvas");
     this.canvas.className = "panes-canvas";
@@ -287,7 +313,8 @@ export class ChartPane {
       this.fxBuckets.clear();
       this.fxSeenV.clear();
       this.lastError = null;
-      this.indicator = this.candles.length >= 30 ? computeAll(this.candles) : null;
+      this.recomputeIndicators();
+      this.renderLegend();
       this.offsetBars = 0;
       this.futureBars = DEFAULT_FUTURE_BARS;
       this.priceOffset = 0;
@@ -331,7 +358,7 @@ export class ChartPane {
           this.candles.push(bar);
           if (this.candles.length > 2000) this.candles.shift();
         }
-        if (this.candles.length >= 30) this.indicator = computeAll(this.candles);
+        this.recomputeIndicators();
         checkPrice(this.symbol, bar.c);
         this.draw();
         this.cb.onStatus(`LIVE ${this.symbol} ${this.timeframe}${b.closed ? " · closed bar" : ""}`);
@@ -401,7 +428,7 @@ export class ChartPane {
         this.mergeCandles(bars);
       }
       this.lastError = null;
-      if (this.candles.length >= 30) this.indicator = computeAll(this.candles);
+      this.recomputeIndicators();
       const last = bars[bars.length - 1];
       checkPrice(this.symbol, last.c);
       this.draw();
@@ -431,7 +458,7 @@ export class ChartPane {
         this.candles = fresh;
       }
       this.lastError = null;
-      if (this.candles.length >= 30) this.indicator = computeAll(this.candles);
+      this.recomputeIndicators();
       const pollLast = this.candles[this.candles.length - 1];
       if (pollLast) checkPrice(this.symbol, pollLast.c);
       // keep the user's visible offset but redraw everything incl. price axis
@@ -584,10 +611,503 @@ export class ChartPane {
     }
   }
 
-  toggleOscillator(): void {
-    const order: OscillatorMode[] = ["rsi", "macd", "off"];
-    this.oscMode = order[(order.indexOf(this.oscMode) + 1) % order.length];
-    this.draw();
+  // ─── indicators ────────────────────────────────────────────────────
+  private indStorageKey(): string { return `multi-chart:inds:${this.symbol.toUpperCase()}`; }
+
+  /** Load the active ids and their saved parameter overrides. */
+  private readIndicatorState(): { ids: string[]; params: Map<string, IndParams> } {
+    const params = new Map<string, IndParams>();
+    try {
+      const raw = window.localStorage.getItem(this.indStorageKey());
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        // v2: { v: 2, ids: string[], params: { [id]: IndParams } }
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          const obj = parsed as { ids?: unknown; params?: unknown };
+          const ids = Array.isArray(obj.ids)
+            ? obj.ids.filter((x): x is string => typeof x === "string" && indicatorById.has(x))
+            : [...DEFAULT_INDICATORS];
+          if (obj.params && typeof obj.params === "object") {
+            for (const [id, rawParams] of Object.entries(obj.params as Record<string, unknown>)) {
+              const def = indicatorById.get(id);
+              if (!def || !rawParams || typeof rawParams !== "object") continue;
+              const values: IndParams = {};
+              for (const param of def.params) {
+                const v = (rawParams as Record<string, unknown>)[param.key];
+                if (typeof v === typeof param.default) values[param.key] = v as IndParamValue;
+              }
+              params.set(id, values);
+            }
+          }
+          return { ids, params };
+        }
+        // v1 migration: bare array of ids
+        if (Array.isArray(parsed)) {
+          return {
+            ids: parsed.filter((x): x is string => typeof x === "string" && indicatorById.has(x)),
+            params,
+          };
+        }
+      }
+    } catch { /* storage blocked — use defaults */ }
+    return { ids: [...DEFAULT_INDICATORS], params };
+  }
+
+  private saveActiveIndicators(): void {
+    try {
+      const params: Record<string, IndParams> = {};
+      for (const id of this.activeIds) {
+        const p = this.paramsById.get(id);
+        if (p && Object.keys(p).length) params[id] = p;
+      }
+      window.localStorage.setItem(
+        this.indStorageKey(),
+        JSON.stringify({ v: 2, ids: this.activeIds, params }),
+      );
+    } catch { /* ignore */ }
+  }
+
+  /** Fully-resolved parameter values for one indicator (defaults + overrides). */
+  private paramValues(id: string): IndParams {
+    const def = indicatorById.get(id);
+    if (!def) return {};
+    return { ...defaultParams(def), ...(this.paramsById.get(id) ?? {}) };
+  }
+
+  /** Recompute every active indicator against the current candle array. */
+  private recomputeIndicators(): void {
+    this.outputs.clear();
+    if (this.candles.length === 0) return;
+    for (const id of this.activeIds) {
+      const def = indicatorById.get(id);
+      if (!def) continue;
+      try { this.outputs.set(id, def.compute(this.candles, this.paramValues(id))); } catch { /* skip broken output */ }
+    }
+  }
+
+  /** How many oscillator strips fit comfortably in this pane's current height. */
+  private maxOscillatorPanes(): number {
+    const h = this.canvasBox().h;
+    return Math.max(1, Math.min(8, Math.floor((h * 0.45) / 34)));
+  }
+
+  /** Open the indicator picker (used by the top-toolbar Indicators button). */
+  openIndicatorPanel(): void {
+    if (!this.indPanel) this.toggleIndicatorPanel();
+  }
+
+  addIndicator(id: string): void {
+    const def = indicatorById.get(id);
+    if (!def || this.activeIds.includes(id)) return;
+    if (def.kind === "oscillator") {
+      const activeOsc = this.activeIds.filter((x) => indicatorById.get(x)?.kind === "oscillator").length;
+      const max = this.maxOscillatorPanes();
+      if (activeOsc >= max) {
+        this.cb.onStatus(`This pane fits ${max} oscillator pane(s) — remove one before adding ${def.short}`);
+        return;
+      }
+    }
+    this.activeIds.push(id);
+    this.recomputeIndicators();
+    this.saveActiveIndicators();
+    this.renderLegend();
+    this.syncPanelItem(id);
+    this.requestFitAndDraw();
+    this.cb.onStatus(`Added ${def.name}${def.kind === "oscillator" ? " — its own pane below the chart" : " — drawn on the price chart"}`);
+  }
+
+  removeIndicator(id: string): void {
+    const idx = this.activeIds.indexOf(id);
+    if (idx < 0) return;
+    if (this.settingsId === id) this.closeIndicatorSettings();
+    const def = indicatorById.get(id);
+    this.activeIds.splice(idx, 1);
+    this.outputs.delete(id);
+    this.saveActiveIndicators();
+    this.renderLegend();
+    this.syncPanelItem(id);
+    this.requestFitAndDraw();
+    if (def) this.cb.onStatus(`Removed ${def.name}`);
+  }
+
+  private syncPanelItem(id: string): void {
+    const item = this.indPanel?.querySelector<HTMLElement>(`.ind-item[data-id="${id}"]`);
+    item?.classList.toggle("active", this.activeIds.includes(id));
+  }
+
+  private toggleIndicator(id: string, item?: HTMLElement): void {
+    if (this.activeIds.includes(id)) this.removeIndicator(id);
+    else this.addIndicator(id);
+    item?.classList.toggle("active", this.activeIds.includes(id));
+  }
+
+  private renderLegend(): void {
+    if (!this.legendEl) return;
+    this.legendEl.textContent = "";
+    const defs = this.activeIds
+      .map((id) => indicatorById.get(id))
+      .filter((d): d is IndicatorDef => !!d);
+    this.legendEl.style.display = defs.length ? "flex" : "none";
+    for (const def of defs) {
+      const chip = document.createElement("span");
+      chip.className = "ind-chip";
+      chip.dataset.id = def.id;
+      chip.title = def.name;
+      const out = this.outputs.get(def.id);
+      const color = out?.plots[0]?.color ?? (def.kind === "overlay" ? "#2962ff" : "#9c27b0");
+      const dot = document.createElement("span");
+      dot.className = "ind-dot";
+      dot.style.background = color;
+      const label = document.createElement("span");
+      label.className = "ind-chip-label";
+      label.textContent = out?.label ?? def.short;
+      const gear = document.createElement("button");
+      gear.className = "ind-chip-gear";
+      gear.textContent = "⚙";
+      gear.title = `edit settings for ${def.name}`;
+      gear.dataset.id = def.id;
+      gear.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleIndicatorSettings(def.id, gear);
+      });
+      const x = document.createElement("button");
+      x.className = "ind-chip-x";
+      x.textContent = "×";
+      x.title = `remove ${def.name}`;
+      x.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.removeIndicator(def.id);
+      });
+      chip.append(dot, label, gear, x);
+      this.legendEl.append(chip);
+    }
+  }
+
+  private onDocPointerDown = (e: PointerEvent): void => {
+    if (!this.indPanel) return;
+    const t = e.target as Node;
+    if (this.indPanel.contains(t) || this.indBtn.contains(t)) return;
+    this.closeIndicatorPanel();
+  };
+
+  private onDocKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape" && this.indPanel) {
+      e.stopPropagation();
+      this.closeIndicatorPanel();
+    }
+  };
+
+  private toggleIndicatorPanel(): void {
+    if (this.indPanel) { this.closeIndicatorPanel(); return; }
+
+    const panel = document.createElement("div");
+    panel.className = "ind-panel";
+    panel.addEventListener("click", (e) => e.stopPropagation());
+
+    const head = document.createElement("div");
+    head.className = "ind-panel-head";
+    const title = document.createElement("span");
+    title.textContent = `Indicators · ${INDICATOR_DEFS.length}`;
+    const close = document.createElement("button");
+    close.className = "ind-panel-close";
+    close.textContent = "×";
+    close.title = "close indicator list";
+    close.addEventListener("click", () => this.closeIndicatorPanel());
+    head.append(title, close);
+
+    const searchWrap = document.createElement("div");
+    searchWrap.className = "ind-panel-search";
+    const search = document.createElement("input");
+    search.type = "search";
+    search.placeholder = "Search indicators…";
+    search.setAttribute("aria-label", "search indicators");
+    search.addEventListener("input", () => this.filterIndicatorPanel(search.value));
+    searchWrap.append(search);
+
+    const body = document.createElement("div");
+    body.className = "ind-panel-body";
+    for (const cat of INDICATOR_CATEGORIES) {
+      const defs = INDICATOR_DEFS.filter((d) => d.category === cat);
+      if (defs.length === 0) continue;
+      const group = document.createElement("div");
+      group.className = "ind-group";
+      const gh = document.createElement("div");
+      gh.className = "ind-group-head";
+      gh.textContent = cat;
+      group.append(gh);
+      for (const def of defs) {
+        const item = document.createElement("button");
+        item.className = "ind-item";
+        item.dataset.id = def.id;
+        item.dataset.search = `${def.name} ${def.short} ${def.category}`.toLowerCase();
+        item.classList.toggle("active", this.activeIds.includes(def.id));
+        const dot = document.createElement("span");
+        dot.className = "ind-item-dot";
+        dot.style.background = def.kind === "overlay" ? "#2962ff" : "#9c27b0";
+        const name = document.createElement("span");
+        name.className = "ind-item-name";
+        name.textContent = def.name;
+        const badge = document.createElement("span");
+        badge.className = "ind-item-badge";
+        badge.textContent = def.kind === "overlay" ? "price" : "pane";
+        item.append(dot, name, badge);
+        item.addEventListener("click", () => this.toggleIndicator(def.id, item));
+        group.append(item);
+      }
+      body.append(group);
+    }
+
+    panel.append(head, searchWrap, body);
+    // Position the panel relative to the viewport (fixed) so it isn't clipped
+    // by the pane's overflow:hidden. Align it under the indBtn, but keep it
+    // inside the usable viewport (account for left rail/sidebar).
+    const btnRect = this.indBtn.getBoundingClientRect();
+    const w = Math.min(300, Math.max(220, window.innerWidth * 0.85));
+    // Compute left rail width from body classes
+    const docBody = document.body;
+    const railCollapsed = docBody.classList.contains("rail-collapsed");
+    const wlOpen = docBody.classList.contains("wl-open");
+    const railWidth = wlOpen ? 232 : (railCollapsed ? 34 : 78);
+    const minLeft = railWidth + 8;
+    const maxLeft = window.innerWidth - w - 8;
+    const left = Math.max(minLeft, Math.min(btnRect.left, maxLeft));
+    const top = btnRect.bottom + 4;
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+    panel.style.right = "auto";
+    document.body.append(panel);
+    this.indPanel = panel;
+    this.indSearch = search;
+    window.setTimeout(() => search.focus(), 0);
+    document.addEventListener("pointerdown", this.onDocPointerDown, true);
+    document.addEventListener("keydown", this.onDocKeyDown, true);
+    this.cb.onStatus(`${INDICATOR_DEFS.length} indicators — click any row to add or remove it`);
+  }
+
+  private filterIndicatorPanel(query: string): void {
+    if (!this.indPanel) return;
+    const q = query.trim().toLowerCase();
+    for (const group of Array.from(this.indPanel.querySelectorAll<HTMLElement>(".ind-group"))) {
+      let visible = 0;
+      for (const item of Array.from(group.querySelectorAll<HTMLElement>(".ind-item"))) {
+        const hit = !q || (item.dataset.search ?? "").includes(q);
+        item.style.display = hit ? "" : "none";
+        if (hit) visible++;
+      }
+      group.style.display = visible > 0 ? "" : "none";
+    }
+  }
+
+  private closeIndicatorPanel(): void {
+    document.removeEventListener("pointerdown", this.onDocPointerDown, true);
+    document.removeEventListener("keydown", this.onDocKeyDown, true);
+    this.indPanel?.remove();
+    this.indPanel = null;
+    this.indSearch = null;
+  }
+
+  // ─── indicator settings ────────────────────────────────────────────
+  private settingsId: string | null = null;
+
+  private settingsAnchor(id: string): HTMLElement | null {
+    return this.legendEl?.querySelector<HTMLElement>(`.ind-chip-gear[data-id="${id}"]`) ?? null;
+  }
+
+  /** Open (or close) the settings popover for one active indicator. */
+  private toggleIndicatorSettings(id: string, anchor: HTMLElement): void {
+    if (this.settingsId === id && this.indSettings) {
+      this.closeIndicatorSettings();
+      return;
+    }
+    this.closeIndicatorSettings();
+    const def = indicatorById.get(id);
+    if (!def || !this.activeIds.includes(id)) return;
+
+    const panel = document.createElement("div");
+    panel.className = "ind-panel ind-settings";
+    panel.addEventListener("click", (e) => e.stopPropagation());
+
+    const head = document.createElement("div");
+    head.className = "ind-panel-head";
+    const title = document.createElement("span");
+    title.textContent = `${def.name} · Settings`;
+    const close = document.createElement("button");
+    close.className = "ind-panel-close";
+    close.textContent = "×";
+    close.title = "close settings";
+    close.addEventListener("click", () => this.closeIndicatorSettings());
+    head.append(title, close);
+
+    const body = document.createElement("div");
+    body.className = "ind-settings-body";
+    const values = this.paramValues(id);
+    if (def.params.length === 0) {
+      const none = document.createElement("div");
+      none.className = "ind-param-hint";
+      none.textContent = "This indicator has no adjustable parameters.";
+      body.append(none);
+    }
+    for (const param of def.params) {
+      const row = document.createElement("div");
+      row.className = "ind-param-row";
+      const lab = document.createElement("label");
+      lab.className = "ind-param-label";
+      lab.textContent = param.label;
+
+      const current = values[param.key] ?? param.default;
+      let apply: (v: IndParamValue) => void;
+
+      if (param.type === "number") {
+        const input = document.createElement("input");
+        input.className = "ind-param-input";
+        input.type = "number";
+        input.step = String(param.step ?? 1);
+        if (param.min !== undefined) input.min = String(param.min);
+        if (param.max !== undefined) input.max = String(param.max);
+        input.value = String(current);
+        input.setAttribute("aria-label", param.label);
+        input.addEventListener("change", () => {
+          let v = Number(input.value);
+          if (!Number.isFinite(v)) v = Number(param.default);
+          if (param.min !== undefined) v = Math.max(param.min, v);
+          if (param.max !== undefined) v = Math.min(param.max, v);
+          input.value = String(v);
+          apply(v);
+        });
+        row.append(lab, input);
+        apply = (v) => this.setIndicatorParam(id, param.key, v);
+      } else if (param.type === "color") {
+        const text = document.createElement("input");
+        text.className = "ind-param-input ind-param-color-text";
+        text.type = "text";
+        text.value = String(current);
+        text.setAttribute("aria-label", param.label + " (CSS color)");
+        const swatch = document.createElement("input");
+        swatch.className = "ind-param-color";
+        swatch.type = "color";
+        swatch.value = this.hexColor(current, "#2962ff");
+        swatch.title = "pick color";
+        swatch.addEventListener("input", () => {
+          text.value = swatch.value;
+          apply(swatch.value);
+        });
+        text.addEventListener("change", () => {
+          const v = text.value.trim();
+          apply(v || String(param.default));
+          swatch.value = this.hexColor(v, swatch.value);
+        });
+        row.append(swatch, lab, text);
+        apply = (v) => this.setIndicatorParam(id, param.key, v);
+      } else {
+        const wrap = document.createElement("label");
+        wrap.className = "ind-param-toggle";
+        const input = document.createElement("input");
+        input.type = "checkbox";
+        input.checked = current === true;
+        input.setAttribute("aria-label", param.label);
+        input.addEventListener("change", () => apply(input.checked));
+        const txt = document.createElement("span");
+        txt.textContent = param.label;
+        wrap.append(input, txt);
+        row.append(wrap);
+        apply = (v) => this.setIndicatorParam(id, param.key, v);
+      }
+      body.append(row);
+    }
+
+    const foot = document.createElement("div");
+    foot.className = "ind-settings-foot";
+    const reset = document.createElement("button");
+    reset.className = "ind-settings-reset";
+    reset.textContent = "Reset to defaults";
+    reset.addEventListener("click", () => {
+      this.paramsById.delete(id);
+      this.saveActiveIndicators();
+      this.recomputeIndicators();
+      this.renderLegend();
+      this.requestFitAndDraw();
+      this.closeIndicatorSettings();
+      this.toggleIndicatorSettings(id, this.settingsAnchor(id) ?? anchor);
+      this.cb.onStatus(`${def.name} reset to defaults`);
+    });
+    const done = document.createElement("button");
+    done.className = "ind-settings-done";
+    done.textContent = "Done";
+    done.addEventListener("click", () => this.closeIndicatorSettings());
+    foot.append(reset, done);
+
+    panel.append(head, body, foot);
+    // place under the gear, clamped inside the usable viewport
+    const anchorRect = anchor.getBoundingClientRect();
+    const w = Math.min(320, Math.max(240, window.innerWidth * 0.85));
+    const docBody = document.body;
+    const railWidth = docBody.classList.contains("wl-open")
+      ? 232
+      : (docBody.classList.contains("rail-collapsed") ? 34 : 78);
+    const left = Math.max(railWidth + 8, Math.min(anchorRect.left - 60, window.innerWidth - w - 8));
+    const top = Math.min(anchorRect.bottom + 4, window.innerHeight - 120);
+    panel.style.left = `${left}px`;
+    panel.style.top = `${Math.max(8, top)}px`;
+    panel.style.right = "auto";
+    document.body.append(panel);
+    this.indSettings = panel;
+    this.settingsId = id;
+    document.addEventListener("pointerdown", this.onSettingsPointerDown, true);
+    document.addEventListener("keydown", this.onSettingsKeyDown, true);
+  }
+
+  /** Convert any CSS color string into #rrggbb for the native color swatch. */
+  private hexColor(value: IndParamValue, fallback: string): string {
+    const s = typeof value === "string" ? value.trim() : "";
+    if (/^#[0-9a-f]{6}$/i.test(s)) return s;
+    if (/^#[0-9a-f]{3}$/i.test(s)) {
+      return "#" + s.slice(1).split("").map((c) => c + c).join("");
+    }
+    const m = s.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+    if (m) {
+      return "#" + [m[1], m[2], m[3]]
+        .map((x) => Number(x).toString(16).padStart(2, "0"))
+        .join("");
+    }
+    return fallback;
+  }
+
+  /** Apply one edited parameter and refresh everything that depends on it. */
+  private setIndicatorParam(id: string, key: string, value: IndParamValue): void {
+    const def = indicatorById.get(id);
+    if (!def || !this.activeIds.includes(id)) return;
+    const params = { ...this.paramValues(id), [key]: value };
+    this.paramsById.set(id, params);
+    this.saveActiveIndicators();
+    this.recomputeIndicators();
+    this.renderLegend();
+    this.requestFitAndDraw();
+    const label = this.outputs.get(id)?.label ?? def.short;
+    this.cb.onStatus(`${label} updated`);
+  }
+
+  private onSettingsPointerDown = (e: PointerEvent): void => {
+    if (!this.indSettings) return;
+    const t = e.target as Node;
+    if (this.indSettings.contains(t)) return;
+    const gear = t instanceof Element ? t.closest(".ind-chip-gear") : null;
+    if (gear) return;
+    this.closeIndicatorSettings();
+  };
+
+  private onSettingsKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape" && this.indSettings) {
+      e.stopPropagation();
+      this.closeIndicatorSettings();
+    }
+  };
+
+  private closeIndicatorSettings(): void {
+    document.removeEventListener("pointerdown", this.onSettingsPointerDown, true);
+    document.removeEventListener("keydown", this.onSettingsKeyDown, true);
+    this.indSettings?.remove();
+    this.indSettings = null;
+    this.settingsId = null;
   }
 
   /** Toggle the neon-green Matrix palette for this pane only. Data feed,
@@ -672,8 +1192,25 @@ export class ChartPane {
       ? volBars >= Math.ceil(slice.length * 0.5)
       : volBars >= Math.max(2, Math.floor(slice.length * 0.15));
     const volH = showVolume ? Math.max(34, Math.round(H * 0.17)) : 0;
-    const oscH = this.oscMode === "off" ? 0 : Math.max(46, Math.round(H * 0.22));
-    const priceBot = H - bottom - volH - (oscH ? oscH + 6 : 0) - 6 - (volH ? 6 : 0);
+    // active oscillator indicators get their own stacked strips below the price
+    const oscDefs = this.activeIds
+      .map((id) => indicatorById.get(id))
+      .filter((d): d is IndicatorDef => !!d && d.kind === "oscillator");
+    const oscGap = 4;
+    // keep at least ~70px for the candles even when several oscillators are on
+    const oscBudget = Math.max(0, H - bottom - top - 70 - volH - (volH ? 6 : 0) - 12);
+    const maxOsc = this.maxOscillatorPanes();
+    const visibleOscDefs = oscDefs.slice(0, maxOsc);
+    const hiddenOsc = oscDefs.length - visibleOscDefs.length;
+    const oscCount = visibleOscDefs.length;
+    const oscAreaH = oscCount === 0
+      ? 0
+      : Math.min(Math.round(H * 0.45), oscCount * 64, oscBudget);
+    const oscH = oscCount === 0 || oscAreaH <= 0
+      ? 0
+      : Math.max(24, Math.floor((oscAreaH - (oscCount - 1) * oscGap) / oscCount));
+    const oscTotalH = oscCount === 0 || oscAreaH <= 0 ? 0 : oscCount * oscH + (oscCount - 1) * oscGap;
+    const priceBot = H - bottom - volH - (oscTotalH ? oscTotalH + 6 : 0) - 6 - (volH ? 6 : 0);
     const priceH = Math.max(40, priceBot - top);
     const yOf = (v: number) => top + ((hi - v) / (hi - lo)) * priceH;
     // futureBars keeps empty room right of the newest candle so its wick/body is
@@ -732,12 +1269,68 @@ export class ChartPane {
       ctx.fillRect(xOf(i) - bodyW / 2, yTop, bodyW, Math.max(1, yBot - yTop));
     }
 
-    // indicator overlays
-    if (this.indicator) {
-      polyline(ctx, this.indicator.sma10, offset, slice, plotLen, yOf, P.sma10, left, right, 1.4);
-      polyline(ctx, this.indicator.sma30, offset, slice, plotLen, yOf, P.sma30, left, right, 1.4);
-      polyline(ctx, this.indicator.ema12, offset, slice, plotLen, yOf, P.ema12, left, right, 1.2);
+    // indicator overlays — bands first, then lines, clipped to the price area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, Math.max(0, right - left), Math.max(0, priceBot - top));
+    ctx.clip();
+    for (const id of this.activeIds) {
+      const def = indicatorById.get(id);
+      const out = this.outputs.get(id);
+      if (!def || !out || def.kind !== "overlay") continue;
+      if (out.bands) {
+        for (const band of out.bands) {
+          this.fillBand(ctx, band, offset, slice, plotLen, yOf, left, right);
+        }
+      }
+      for (const plot of out.plots) {
+        this.strokeSeries(ctx, plot.values, offset, slice, plotLen, yOf, plot.color, left, right, plot.width ?? 1.4, plot.dashed);
+      }
+      if (out.levels) {
+        ctx.save();
+        ctx.setLineDash([4, 4]);
+        ctx.lineWidth = 1;
+        for (const lv of out.levels) {
+          const y = yOf(lv.value);
+          if (y < top || y > priceBot) continue;
+          ctx.strokeStyle = lv.color ?? P.oscGuide;
+          ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+        }
+        ctx.restore();
+      }
+      // Fixed Range Volume Profile — horizontal bars on the right
+      if (def.id === "volprofile" && out.profile) {
+        const prof = out.profile;
+        const barH = (priceBot - top) / prof.profiles.length;
+        const maxBarW = right - left;
+        ctx.save();
+        ctx.globalAlpha = 0.7;
+        for (const p of prof.profiles) {
+          if (p.width <= 0) continue;
+          const y = yOf(p.price);
+          if (y < top || y > priceBot) continue;
+          const w = p.width * maxBarW;
+          const xStart = right - w;
+          ctx.fillStyle = prof.barColor;
+          ctx.fillRect(xStart, y - barH / 2, w, barH);
+        }
+        // POC (Point of Control) line
+        if (prof.showPoc && prof.profiles.length) {
+          let poc = prof.profiles[0];
+          for (const p of prof.profiles) if (p.volume > poc.volume) poc = p;
+          const pocY = yOf(poc.price);
+          if (pocY >= top && pocY <= priceBot) {
+            ctx.strokeStyle = prof.pocColor;
+            ctx.lineWidth = 1.5;
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath(); ctx.moveTo(left, pocY); ctx.lineTo(right, pocY); ctx.stroke();
+            ctx.setLineDash([]);
+          }
+        }
+        ctx.restore();
+      }
     }
+    ctx.restore();
 
     // TradingView-style last-price line — tracks the live close across the pane.
     // Every live update path calls draw() (Binance WS, IB poll, Yahoo poll), so
@@ -792,49 +1385,24 @@ export class ChartPane {
       }
     }
 
-    // oscillator strip (RSI / MACD)
+    // oscillator strips — one per active oscillator indicator
     const oscTop = volTop + (showVolume ? volH + 6 : 0);
-    if (this.oscMode !== "off" && this.indicator) {
-      const series = this.oscMode === "rsi" ? this.indicator.rsi : this.indicator.macd.hist;
-      let lo2 = -Infinity, hi2 = Infinity;
-      for (const v of series) { if (v == null) continue; if (v < lo2) lo2 = v; if (v > hi2) hi2 = v; }
-      if (!Number.isFinite(lo2) || !Number.isFinite(hi2) || hi2 - lo2 < 1) { lo2 = 30; hi2 = 70; }
-      if (this.oscMode === "rsi") { lo2 = Math.min(lo2, 30); hi2 = Math.max(hi2, 70); }
-      else { const m = Math.max(Math.abs(lo2), Math.abs(hi2)) || 1; lo2 = -m; hi2 = m; }
-      const yTop = oscTop + 4, yBot = oscTop + oscH - 4;
-      const j = (v: number) => yBot - ((v - lo2) / (hi2 - lo2)) * (yBot - yTop);
-
-      ctx.strokeStyle = P.grid;
-      ctx.beginPath();
-      ctx.moveTo(left, yTop); ctx.lineTo(right, yTop);
-      ctx.moveTo(left, oscTop + oscH / 2); ctx.lineTo(right, oscTop + oscH / 2);
-      ctx.moveTo(left, yBot); ctx.lineTo(right, yBot);
-      ctx.stroke();
-
-      if (this.oscMode === "rsi") {
-        ctx.setLineDash([4, 4]); ctx.strokeStyle = P.oscGuide;
-        for (const lv of [70, 30]) {
-          const y = j(lv); ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
-        }
-        ctx.setLineDash([]);
-        polyline(ctx, series, offset, slice, plotLen, j, P.rsi, left, right, 1.6);
-        ctx.fillStyle = P.dimText;
-        ctx.textAlign = "left"; ctx.fillText("RSI 14", left + 4, yTop + 4);
-        ctx.textAlign = "right";
-        ctx.fillText(String(Math.round(series[series.length - 1] ?? 0)), right - 4, yTop + 4);
-      } else {
-        for (let i = 0; i < slice.length; i++) {
-          const v = series[offset + i];
-          if (v == null) continue;
-          const y = j(v), yZero = j(0);
-          ctx.fillStyle = v >= 0 ? P.macdHistUp : P.macdHistDown;
-          ctx.fillRect(xOf(i) - (step - 2) / 2, Math.min(y, yZero), Math.max(1, step - 2), Math.max(1, Math.abs(y - yZero)));
-        }
-        polyline(ctx, this.indicator.macd.signal, offset, slice, plotLen, j, P.macdSignal, left, right, 1.2);
-        polyline(ctx, this.indicator.macd.macd, offset, slice, plotLen, j, P.macd, left, right, 1.2);
-        ctx.fillStyle = P.dimText;
-        ctx.textAlign = "left"; ctx.fillText("MACD", left + 4, yTop + 4);
-      }
+    for (let k = 0; k < visibleOscDefs.length; k++) {
+      const def = visibleOscDefs[k];
+      const out = this.outputs.get(def.id);
+      if (!out) continue;
+      this.drawOscillatorStrip(
+        ctx, P, def, out,
+        oscTop + k * (oscH + oscGap), oscH,
+        offset, slice, plotLen, left, right, step, xOf,
+      );
+    }
+    if (hiddenOsc > 0) {
+      ctx.fillStyle = P.mutedText;
+      ctx.font = FONT_DIM;
+      ctx.textAlign = "right";
+      ctx.textBaseline = "bottom";
+      ctx.fillText(`+${hiddenOsc} oscillator pane(s) hidden — remove one to show`, right - 4, (showVolume ? volTop + 10 : priceBot - 4));
     }
 
     // drawings — anchored to time/price so they survive pan/zoom/timeframe
@@ -984,6 +1552,184 @@ export class ChartPane {
     }
 
     this.updatePriceLabel();
+  }
+
+  // ─── indicator rendering helpers ───────────────────────────────────
+  private fillBand(
+    ctx: CanvasRenderingContext2D,
+    band: { upper: Series; lower: Series; color: string },
+    offset: number,
+    slice: Candle[],
+    plotLen: number,
+    yOf: (v: number) => number,
+    left: number,
+    right: number,
+  ): void {
+    const xAt = (i: number): number => left + ((i + 0.5) / plotLen) * (right - left);
+    let started = false;
+    ctx.beginPath();
+    for (let i = 0; i < slice.length; i++) {
+      const u = band.upper[offset + i];
+      if (u === null) continue;
+      const x = xAt(i);
+      if (!started) { ctx.moveTo(x, yOf(u)); started = true; }
+      else ctx.lineTo(x, yOf(u));
+    }
+    if (!started) return;
+    for (let i = slice.length - 1; i >= 0; i--) {
+      const l = band.lower[offset + i];
+      if (l === null) continue;
+      ctx.lineTo(xAt(i), yOf(l));
+    }
+    ctx.closePath();
+    ctx.fillStyle = band.color;
+    ctx.fill();
+  }
+
+  private strokeSeries(
+    ctx: CanvasRenderingContext2D,
+    values: Series,
+    offset: number,
+    slice: Candle[],
+    plotLen: number,
+    yOf: (v: number) => number,
+    color: string,
+    left: number,
+    right: number,
+    width: number,
+    dashed?: boolean,
+  ): void {
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = width;
+    if (dashed) ctx.setLineDash([5, 4]);
+    ctx.beginPath();
+    let started = false;
+    for (let i = 0; i < slice.length; i++) {
+      const v = values[offset + i];
+      if (v === null) { started = false; continue; }
+      const x = left + ((i + 0.5) / plotLen) * (right - left);
+      const y = yOf(v);
+      if (!started) { ctx.moveTo(x, y); started = true; }
+      else ctx.lineTo(x, y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  private drawOscillatorStrip(
+    ctx: CanvasRenderingContext2D,
+    P: ReturnType<typeof palette>,
+    def: IndicatorDef,
+    out: IndicatorOutput,
+    stripTop: number,
+    stripH: number,
+    offset: number,
+    slice: Candle[],
+    plotLen: number,
+    left: number,
+    right: number,
+    step: number,
+    xOf: (i: number) => number,
+  ): void {
+    const yTop = stripTop + 4;
+    const yBot = stripTop + stripH - 4;
+    if (yBot - yTop < 8) return;
+
+    let lo = Infinity, hi = -Infinity;
+    const scan = (series: Series | undefined): void => {
+      if (!series) return;
+      for (let i = 0; i < slice.length; i++) {
+        const v = series[offset + i];
+        if (v === null) continue;
+        if (v < lo) lo = v;
+        if (v > hi) hi = v;
+      }
+    };
+    for (const p of out.plots) scan(p.values);
+    scan(out.hist?.values);
+    if (out.range) { lo = out.range[0]; hi = out.range[1]; }
+    if (!Number.isFinite(lo) || !Number.isFinite(hi)) { lo = 0; hi = 1; }
+    if (out.range === undefined) {
+      if (hi - lo < 1e-9) { lo -= 1; hi += 1; }
+      else { const pad = (hi - lo) * 0.08; lo -= pad; hi += pad; }
+    }
+    const yOf = (v: number): number => yBot - ((v - lo) / (hi - lo)) * (yBot - yTop);
+
+    // frame
+    ctx.strokeStyle = P.grid;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(left, stripTop); ctx.lineTo(right, stripTop);
+    ctx.moveTo(left, yBot); ctx.lineTo(right, yBot);
+    ctx.stroke();
+
+    // reference levels
+    if (out.levels) {
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = P.oscGuide;
+      for (const lv of out.levels) {
+        if (lv.value < lo || lv.value > hi) continue;
+        const y = yOf(lv.value);
+        ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
+      }
+      ctx.restore();
+    }
+    if (out.zero && lo < 0 && hi > 0) {
+      ctx.strokeStyle = P.oscGuide;
+      ctx.beginPath(); const z = yOf(0); ctx.moveTo(left, z); ctx.lineTo(right, z); ctx.stroke();
+    }
+
+    // histogram
+    if (out.hist) {
+      const zeroY = lo <= 0 && hi >= 0 ? yOf(0) : yBot;
+      const barW = Math.max(1, step - 2);
+      for (let i = 0; i < slice.length; i++) {
+        const v = out.hist.values[offset + i];
+        if (v === null) continue;
+        const y = yOf(v);
+        const col = out.hist.colors?.[offset + i]
+          ?? (v >= 0 ? (out.hist.colorUp ?? P.up) : (out.hist.colorDown ?? P.down));
+        if (!col) continue;
+        ctx.fillStyle = col;
+        ctx.fillRect(xOf(i) - barW / 2, Math.min(y, zeroY), barW, Math.max(1, Math.abs(y - zeroY)));
+      }
+    }
+
+    // lines
+    for (const plot of out.plots) {
+      this.strokeSeries(ctx, plot.values, offset, slice, plotLen, yOf, plot.color, left, right, plot.width ?? 1.4, plot.dashed);
+    }
+
+    // legend: name + latest value(s)
+    ctx.font = FONT_DIM;
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.fillStyle = P.dimText;
+    ctx.fillText(out.label ?? def.short, left + 4, stripTop + 9);
+    const parts: string[] = [];
+    for (const plot of out.plots) {
+      let last: number | null = null;
+      for (let i = offset + slice.length - 1; i >= 0; i--) {
+        const v = plot.values[i];
+        if (v !== null) { last = v; break; }
+      }
+      if (last !== null) parts.push(`${plot.label} ${fmtOsc(last)}`);
+    }
+    if (out.hist) {
+      let last: number | null = null;
+      for (let i = offset + slice.length - 1; i >= 0; i--) {
+        const v = out.hist.values[i];
+        if (v !== null) { last = v; break; }
+      }
+      if (last !== null) parts.push(fmtOsc(last));
+    }
+    if (parts.length > 0) {
+      ctx.textAlign = "right";
+      ctx.fillStyle = P.mutedText;
+      ctx.fillText(parts.join("  "), right - 4, stripTop + 9);
+    }
   }
 
   // ─── interaction ───────────────────────────────────────────────────
@@ -1548,7 +2294,12 @@ export class ChartPane {
     this.shapes = listShapes(s, this.timeframe);
     this.pending = []; this.brushPts = null;
     this.candles = [];
-    this.indicator = null;
+    this.outputs.clear();
+    const indState = this.readIndicatorState();
+    this.activeIds = indState.ids;
+    this.paramsById = indState.params;
+    this.closeIndicatorSettings();
+    this.renderLegend();
     this.lastError = null;
     this.offsetBars = 0;
     this.futureBars = DEFAULT_FUTURE_BARS;
@@ -1614,6 +2365,8 @@ export class ChartPane {
 
   /** Cleanup without notifying the host — used when converting pane kinds. */
   dispose(): void {
+    this.closeIndicatorPanel();
+    this.closeIndicatorSettings();
     this.closeLiveFeed();
     this.stopYahooPoll();
     this.stopIbPoll();
@@ -1686,6 +2439,18 @@ function fmtPrice(v: number): string {
   if (abs >= 1) return v.toFixed(4);
   if (abs >= 0.01) return v.toFixed(5);
   return v.toFixed(6);
+}
+
+/** Compact value formatter for oscillator legends (RSI, MACD, OBV, …). */
+function fmtOsc(v: number): string {
+  if (!Number.isFinite(v)) return "—";
+  const abs = Math.abs(v);
+  if (abs >= 1e9) return `${(v / 1e9).toFixed(2)}B`;
+  if (abs >= 1e6) return `${(v / 1e6).toFixed(2)}M`;
+  if (abs >= 1e4) return `${(v / 1e3).toFixed(1)}K`;
+  if (abs >= 100) return v.toFixed(1);
+  if (abs >= 1) return v.toFixed(2);
+  return v.toFixed(4);
 }
 
 function fmtTime(ms: number, tf: Timeframe): string {

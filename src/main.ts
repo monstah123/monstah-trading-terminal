@@ -1013,6 +1013,34 @@ const watchlist = initWatchlist({
 const alertsBtn = document.getElementById("alertsBtn") as HTMLButtonElement;
 initAlertsPanel({ button: alertsBtn, onNotice: (msg) => setStatus(msg) });
 
+// ─── global Indicators button ─────────────────────────────────────────
+// Always-visible entry point: opens the same 51-indicator picker on the
+// focused native pane (or the last visible native pane when none is focused).
+{
+  const indicatorsBtn = document.createElement("button");
+  indicatorsBtn.id = "indicatorsBtn";
+  indicatorsBtn.className = "btn";
+  indicatorsBtn.textContent = "ƒx Indicators";
+  indicatorsBtn.title = "add / remove / edit indicators on the focused native chart (51 built-in)";
+  indicatorsBtn.addEventListener("click", () => {
+    const focusedNative =
+      focusedPane && focusedPane.kind === "native" && focusedPane.wrap.style.display !== "none"
+        ? (focusedPane as ChartPane)
+        : null;
+    const visibleNative = state.panes.filter(
+      (p): p is ChartPane => p.kind === "native" && p.wrap.style.display !== "none",
+    );
+    const target = focusedNative ?? visibleNative[visibleNative.length - 1] ?? null;
+    if (!target) {
+      setStatus("Add a native pane first — TradingView panes use their own indicator menu.");
+      return;
+    }
+    target.wrap.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    target.openIndicatorPanel();
+  });
+  watchlistBtn.before(indicatorsBtn);
+}
+
 // ─── boot ─────────────────────────────────────────────────────────────
 const restored = restoreSession();
 if (!restored) {
