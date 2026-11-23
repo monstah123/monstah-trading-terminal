@@ -266,9 +266,9 @@ one click away.
 - All DOM is built with `createElement`, so feed titles can never inject HTML.
   Escape, the × button, and outside clicks close it.
 
-**Verify:** open the drawer on localhost:8080 — 75 events for the current week
-render under day headers; High filter narrows to 5 and USD to 24; close/Escape
-works.
+**Verify:** open the drawer on localhost:8080 — the filter defaults to USD +
+Medium, showing 5 of 75 current-week events; All restores the full list;
+close/Escape works.
 
 ### Economic calendar: browse previous weeks and months
 

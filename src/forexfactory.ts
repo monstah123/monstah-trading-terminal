@@ -46,8 +46,9 @@ function rangeLabel(d: Date): string {
 
 const todayStart = startOfWeek(new Date());
 let weekStart = new Date(todayStart);
-let currency = "ALL";
-let impact = "ALL";
+// Default view: medium-impact US events — the usual day-trader shortlist.
+let currency = "USD";
+let impact = "Medium";
 let events: FfEvent[] = [];
 let source: Source = "Forex Factory";
 let loading = false;
