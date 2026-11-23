@@ -2,7 +2,8 @@
 // drawtools.ts — drawing layer shared by every ChartPane.
 // Shapes are anchored to (timeMs, price) pairs, exactly like TradingView:
 // they survive panning, zooming and timeframe changes.
-// Persisted per symbol+timeframe key in localStorage.
+// Persisted per symbol (NOT per timeframe) in localStorage, and mirrored live
+// to every open pane showing the same symbol.
 // ────────────────────────────────────────────────────────────────────────────
 
 import { palette } from "./theme.js";
@@ -59,7 +60,45 @@ export const CLICK_COUNT: Partial<Record<ToolId, number>> = {
 /** Tools drawn by press-drag-release instead of clicks. */
 export const DRAG_TOOLS: ReadonlySet<ToolId> = new Set<ToolId>(["brush"]);
 
-const LS_KEY = (sym: string, tf: string) => `mc-draw:${sym}:${tf}`;
+/** One bucket per symbol — drawings stay visible when the timeframe changes. */
+const LEGACY_PREFIX = "mc-draw:";
+const LS_PREFIX = "mc-draw:v2:";
+const LS_KEY = (sym: string) => `${LS_PREFIX}${sym.toUpperCase()}`;
+/** Fired after a write so other panes showing the same symbol can refresh. */
+export const SHAPES_EVENT = "multi-chart:shapes-changed";
+
+function parseShapes(raw: string): Shape[] {
+  const arr = JSON.parse(raw) as Shape[];
+  return Array.isArray(arr)
+    ? arr.filter((s): s is Shape => !!s && typeof s.kind === "string" && !!s.a && typeof s.a.t === "number")
+    : [];
+}
+
+/** One-time upgrade from the old `mc-draw:<SYM>:<TF>` buckets. */
+function migrateLegacy(symbol: string): Shape[] | null {
+  const prefix = `${LEGACY_PREFIX}${symbol.toUpperCase()}:`;
+  const legacy: string[] = [];
+  const byId = new Map<string, Shape>();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key || !key.startsWith(prefix)) continue;
+      legacy.push(key);
+      for (const s of parseShapes(localStorage.getItem(key) ?? "[]")) byId.set(s.id, s);
+    }
+    if (legacy.length === 0) return null;
+    const merged = [...byId.values()];
+    localStorage.setItem(LS_KEY(symbol), JSON.stringify(merged));
+    for (const key of legacy) localStorage.removeItem(key);
+    return merged;
+  } catch { return null; }
+}
+
+function notifyShapes(symbol: string): void {
+  try {
+    window.dispatchEvent(new CustomEvent(SHAPES_EVENT, { detail: { symbol: symbol.toUpperCase() } }));
+  } catch { /* no window (SSR/tests) */ }
+}
 
 /** Pips per unit for common symbols — adjust as needed */
 function getPipSize(symbol: string): number {
@@ -113,24 +152,27 @@ export function newShapeId(): string {
   return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
 }
 
-export function listShapes(symbol: string, timeframe: string): Shape[] {
+/** `timeframe` is accepted for compatibility but intentionally ignored. */
+export function listShapes(symbol: string, _timeframe?: string): Shape[] {
   try {
-    const raw = localStorage.getItem(LS_KEY(symbol, timeframe));
-    if (!raw) return [];
-    const arr = JSON.parse(raw) as Shape[];
-    return Array.isArray(arr) ? arr.filter((s) => s && typeof s.kind === "string" && s.a && typeof s.a.t === "number") : [];
+    const raw = localStorage.getItem(LS_KEY(symbol));
+    if (raw) return parseShapes(raw);
+    return migrateLegacy(symbol) ?? [];
   } catch { return []; }
 }
 
-export function saveShapes(symbol: string, timeframe: string, shapes: Shape[]): void {
+export function saveShapes(symbol: string, _timeframe?: string, shapes?: Shape[]): void {
+  const list = shapes ?? [];
   try {
-    if (shapes.length === 0) localStorage.removeItem(LS_KEY(symbol, timeframe));
-    else localStorage.setItem(LS_KEY(symbol, timeframe), JSON.stringify(shapes));
+    if (list.length === 0) localStorage.removeItem(LS_KEY(symbol));
+    else localStorage.setItem(LS_KEY(symbol), JSON.stringify(list));
   } catch { /* quota / sandbox */ }
+  notifyShapes(symbol);
 }
 
-export function clearShapes(symbol: string, timeframe: string): void {
-  try { localStorage.removeItem(LS_KEY(symbol, timeframe)); } catch { /* ignore */ }
+export function clearShapes(symbol: string, _timeframe?: string): void {
+  try { localStorage.removeItem(LS_KEY(symbol)); } catch { /* ignore */ }
+  notifyShapes(symbol);
 }
 
 // ─── geometry: hit test in pixel space against a render context ────────

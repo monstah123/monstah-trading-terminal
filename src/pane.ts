@@ -10,7 +10,7 @@ import { MAX_BARS, YAHOO_POLL_MS } from "./constants.js";
 import { INDICATOR_DEFS, INDICATOR_CATEGORIES, indicatorById, DEFAULT_INDICATORS, defaultParams } from "./indicatorlib.js";
 import type { IndicatorDef, IndicatorOutput, IndParams, IndParamValue, Series } from "./indicatorlib.js";
 import { loadHistory, loadYahooRefresh, loadIbCandles, loadIbHistory, isBinanceSymbol, openBinanceKlineStream } from "./feed.js";
-import { listShapes, saveShapes, hitTest, drawShape, newShapeId, CLICK_COUNT, DRAG_TOOLS } from "./drawtools.js";
+import { listShapes, saveShapes, hitTest, drawShape, newShapeId, CLICK_COUNT, DRAG_TOOLS, SHAPES_EVENT } from "./drawtools.js";
 import { palette, matrixPalette, isMatrixSymbol, setMatrixSymbol } from "./theme.js";
 import type { Shape, ToolId, Anchor, DrawCtx } from "./drawtools.js";
 import { listAlerts, addAlert, removeAlert, checkPrice, ensureNotificationPermission } from "./alerts.js";
@@ -86,6 +86,8 @@ export class ChartPane {
   private hscrollInput!: HTMLInputElement;
 
   private candles: Candle[] = [];
+  /** bumped on every (re)load so a slow older response can't overwrite a newer one */
+  private loadSeq = 0;
   /** ids of the indicators this pane is currently showing (order = draw order) */
   private activeIds: string[] = [];
   /** computed output per active indicator id */
@@ -97,6 +99,13 @@ export class ChartPane {
   /** picker filtered to starred indicators only */
   private favOnly = false;
   private onFavoritesChanged = (): void => { if (this.indPanel) this.renderIndicatorPanelList(); };
+  /** keep every pane of the same symbol in sync when a drawing is added/removed */
+  private onShapesChanged = (e: Event): void => {
+    const sym = (e as CustomEvent<{ symbol?: string }>).detail?.symbol;
+    if (sym && sym !== this.symbol.toUpperCase()) return;
+    this.shapes = listShapes(this.symbol);
+    this.requestFitAndDraw();
+  };
   /** user-edited parameter values per active indicator id */
   private paramsById = new Map<string, IndParams>();
   private indSettings: HTMLElement | null = null;
@@ -167,6 +176,7 @@ export class ChartPane {
     this.paramsById = indState.params;
     this.buildDom();
     window.addEventListener(FAV_EVENT, this.onFavoritesChanged);
+    window.addEventListener(SHAPES_EVENT, this.onShapesChanged);
     this.renderLegend();
     this.requestFitAndDraw();
     this.countdownTimer = window.setInterval(() => this.updateCountdown(), 1000);
@@ -323,9 +333,17 @@ export class ChartPane {
   }
 
   async load(): Promise<void> {
+    const seq = ++this.loadSeq;
+    // Cancel the previous symbol/timeframe's live feeds immediately. Without
+    // this, a slow websocket or poll can keep writing old bars into the chart
+    // after a timeframe switch and make the pane look frozen.
+    this.closeLiveFeed();
+    this.stopYahooPoll();
+    this.stopIbPoll();
     this.cb.onStatus(`Loading ${this.symbol} ${this.timeframe}…`);
     try {
       const r = await loadHistory(this.symbol, this.timeframe);
+      if (seq !== this.loadSeq) return;
       this.candles = r.candles;
       // Fit the initial zoom to what the feed actually returned. A fresh IB FX
       // session can contain fewer than 20 bars; with the old fixed 160-bar
@@ -348,32 +366,33 @@ export class ChartPane {
       this.stopIbPoll();
       this.ibLastSync = 0;
       if (r.source === "binance") {
-        this.stopYahooPoll();
-        this.startLiveFeed();
+        this.startLiveFeed(seq);
       } else if (r.source === "ib") {
-        this.stopYahooPoll();
-        this.startIbPoll();
+        this.startIbPoll(seq);
       } else {
-        this.stopYahooPoll();
         const fxNow = /^[A-Za-z]{6}=X$/.test(this.symbol);
         if (fxNow && ["1m", "5m", "15m", "30m", "1h"].includes(this.timeframe)) {
           this.enterFxLiveMode();
         } else {
-          this.startYahooPoll();
+          this.startYahooPoll(seq);
         }
       }
       this.draw();
+      // If the live feed never emits a tick, don't leave "Loading…" on screen.
+      this.cb.onStatus(`${r.note} · ${this.symbol} ${this.timeframe}`);
     } catch (err) {
+      if (seq !== this.loadSeq) return;
       this.lastError = (err as Error).message.slice(0, 160);
       this.cb.onStatus(`ERR ${this.symbol}: ${this.lastError}`);
       this.requestFitAndDraw();
     }
   }
 
-  private startLiveFeed(): void {
+  private startLiveFeed(seq: number = this.loadSeq): void {
     this.closeLiveFeed();
     try {
       this.wsHandle = openBinanceKlineStream(this.symbol, this.timeframe, (b) => {
+        if (seq !== this.loadSeq) return;
         const last = this.candles[this.candles.length - 1];
         const bar: Candle = { t: b.t, o: b.o, h: b.h, l: b.l, c: b.c, v: b.v };
         if (last && Math.floor(last.t / 1000) === Math.floor(bar.t / 1000)) {
@@ -400,9 +419,9 @@ export class ChartPane {
   }
 
   // ─── Yahoo polling (snapshot data, refreshed on an interval) ───────
-  private startYahooPoll(): void {
+  private startYahooPoll(seq: number = this.loadSeq): void {
     this.stopYahooPoll();
-    this.yahooPollTimer = window.setInterval(() => { void this.pollYahoo(); }, YAHOO_POLL_MS);
+    this.yahooPollTimer = window.setInterval(() => { void this.pollYahoo(seq); }, YAHOO_POLL_MS);
   }
 
   private stopYahooPoll(): void {
@@ -413,9 +432,9 @@ export class ChartPane {
   }
 
   // ─── IB polling (live 1m bar aggregated from gateway ticks) ─────────
-  private startIbPoll(): void {
+  private startIbPoll(seq: number = this.loadSeq): void {
     this.stopIbPoll();
-    this.ibPollTimer = window.setInterval(() => { void this.pollIb(); }, 1000);
+    this.ibPollTimer = window.setInterval(() => { void this.pollIb(seq); }, 1000);
   }
 
   private stopIbPoll(): void {
@@ -434,18 +453,23 @@ export class ChartPane {
     this.candles = merged.length > MAX_BARS ? merged.slice(-MAX_BARS) : merged;
   }
 
-  private async pollIb(): Promise<void> {
+  private async pollIb(seq: number = this.loadSeq): Promise<void> {
+    const symbol = this.symbol;
+    const tf = this.timeframe;
+    const stale = (): boolean => seq !== this.loadSeq || symbol !== this.symbol || tf !== this.timeframe;
     try {
+      if (stale()) return;
       // periodic full resync so closed bars and gaps are corrected
       if (!this.fxLiveOnly && Date.now() - this.ibLastSync > 30_000) {
         this.ibLastSync = Date.now();
         try {
-          const full = await loadIbHistory(this.symbol, this.timeframe);
+          const full = await loadIbHistory(symbol, tf);
+          if (stale()) return;
           this.mergeCandles(full);
         } catch { /* keep current bars */ }
       }
-      const bars = await loadIbCandles(this.symbol);
-      if (bars.length === 0) return;
+      const bars = await loadIbCandles(symbol);
+      if (stale() || bars.length === 0) return;
       if (this.fxLiveOnly) {
         this.updateFxBuckets(bars);
       } else {
@@ -454,23 +478,29 @@ export class ChartPane {
       this.lastError = null;
       this.recomputeIndicators();
       const last = bars[bars.length - 1];
-      checkPrice(this.symbol, last.c);
+      checkPrice(symbol, last.c);
       this.draw();
       const liveLabel = this.fxLiveOnly ? "LIVE ticks → real candles" : "LIVE";
-      this.cb.onStatus(`IB ${this.symbol} ${this.timeframe} · ${liveLabel} · ${new Date(last.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`);
+      this.cb.onStatus(`IB ${symbol} ${tf} · ${liveLabel} · ${new Date(last.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`);
     } catch (err) {
-      this.cb.onStatus(`IB ${this.symbol} poll failed — is TWS/IB Gateway running? ${(err as Error).message.slice(0, 90)}`);
+      if (stale()) return;
+      this.cb.onStatus(`IB ${symbol} poll failed — is TWS/IB Gateway running? ${(err as Error).message.slice(0, 90)}`);
     }
   }
 
-  private async pollYahoo(): Promise<void> {
+  private async pollYahoo(seq: number = this.loadSeq): Promise<void> {
+    const symbol = this.symbol;
+    const tf = this.timeframe;
+    const stale = (): boolean => seq !== this.loadSeq || symbol !== this.symbol || tf !== this.timeframe;
     try {
-      const fresh = await loadYahooRefresh(this.symbol, this.timeframe);
+      if (stale()) return;
+      const fresh = await loadYahooRefresh(symbol, tf);
+      if (stale()) return;
       if (fresh.length === 0) {
-        console.warn(`[pane ${this.symbol} ${this.timeframe}] empty poll response — keeping ${this.candles.length} existing bars`);
+        console.warn(`[pane ${symbol} ${tf}] empty poll response — keeping ${this.candles.length} existing bars`);
         return;
       }
-      const intraday = ["1m", "5m", "15m", "30m", "1h", "4h"].includes(this.timeframe);
+      const intraday = ["1m", "5m", "15m", "30m", "1h", "4h"].includes(tf);
       if (intraday && this.candles.length > 0) {
         // merge polled bars into existing history by timestamp
         const byT = new Map<number, Candle>();
@@ -484,13 +514,14 @@ export class ChartPane {
       this.lastError = null;
       this.recomputeIndicators();
       const pollLast = this.candles[this.candles.length - 1];
-      if (pollLast) checkPrice(this.symbol, pollLast.c);
+      if (pollLast) checkPrice(symbol, pollLast.c);
       // keep the user's visible offset but redraw everything incl. price axis
       this.draw();
       const last = this.candles[this.candles.length - 1];
-      if (last) this.cb.onStatus(`Yahoo ${this.symbol} ${this.timeframe} · last ${new Date(last.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })} · 5s refresh`);
+      if (last) this.cb.onStatus(`Yahoo ${symbol} ${tf} · last ${new Date(last.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })} · 5s refresh`);
     } catch (err) {
-      console.warn(`[pane ${this.symbol} ${this.timeframe}] poll failed: ${(err as Error).message}`);
+      if (stale()) return;
+      console.warn(`[pane ${symbol} ${tf}] poll failed: ${(err as Error).message}`);
     }
   }
 
@@ -2523,6 +2554,7 @@ export class ChartPane {
   /** Cleanup without notifying the host — used when converting pane kinds. */
   dispose(): void {
     window.removeEventListener(FAV_EVENT, this.onFavoritesChanged);
+    window.removeEventListener(SHAPES_EVENT, this.onShapesChanged);
     this.closeIndicatorPanel();
     this.closeIndicatorSettings();
     this.closeLiveFeed();
