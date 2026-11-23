@@ -3,6 +3,8 @@
 //
 //   /api/yahoo-history?symbol=AAPL&interval=1d&range=2y
 //       ↓ server-side fetch to Yahoo Finance v8, returned as CORS-able JSON
+//   /api/ff-calendar?week=this|next
+//       ↓ server-side fetch to Forex Factory's public weekly calendar JSON
 //
 // Why a proxy: Yahoo Finance's public chart endpoint doesn't send
 // Access-Control-Allow-Origin for arbitrary origins, and the whole
@@ -231,6 +233,53 @@ async function handleIb(url, res) {
   }
 }
 
+// Forex Factory publishes a clean weekly JSON calendar used by many terminals.
+// Cache it briefly so opening the panel + refreshing doesn't hammer the feed.
+const FF_URLS = {
+  this: "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+  next: "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+};
+const ffCache = new Map(); // week -> { at, body }
+const FF_TTL_MS = 5 * 60_000;
+
+async function handleFfCalendar(url, res) {
+  const week = url.searchParams.get("week") === "next" ? "next" : "this";
+  const hit = ffCache.get(week);
+  if (hit && Date.now() - hit.at < FF_TTL_MS) {
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
+    res.end(hit.body);
+    return;
+  }
+  try {
+    const r = await fetch(FF_URLS[week], {
+      headers: {
+        "user-agent": "Mozilla/5.0 (compatible; multi-chart/1.0)",
+        accept: "application/json",
+      },
+      redirect: "follow",
+    });
+    const body = await r.text();
+    if (!r.ok) {
+      // The next-week file is published late; a 404 means "not available yet",
+      // not a broken widget. Serve an empty list so the UI can say so.
+      if (week === "next" && r.status === 404) {
+        ffCache.set(week, { at: Date.now(), body: "[]" });
+        res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
+        res.end("[]");
+        return;
+      }
+      throw new Error(`upstream ${r.status}`);
+    }
+    JSON.parse(body); // reject an HTML error page before caching it
+    ffCache.set(week, { at: Date.now(), body });
+    res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
+    res.end(body);
+  } catch (err) {
+    res.writeHead(502, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ error: "forex factory fetch failed", detail: String(err).slice(0, 200) }));
+  }
+}
+
 const server = http.createServer((req, res) => {
   void (async () => {
     try {
@@ -241,6 +290,10 @@ const server = http.createServer((req, res) => {
       }
       if (url.pathname === "/api/quotes" && req.method === "GET") {
         await handleQuotes(url, res);
+        return;
+      }
+      if (url.pathname === "/api/ff-calendar" && req.method === "GET") {
+        await handleFfCalendar(url, res);
         return;
       }
       if (url.pathname.startsWith("/api/ib/") && req.method === "GET") {

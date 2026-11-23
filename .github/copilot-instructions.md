@@ -246,3 +246,29 @@ stays visible above it. Drag it: chart scrolls through history (screenshot
 test: newest → 14h back). Mouse Shift+drag also moves the thumb; plain drag
 stays vertical pan (`↕ Pan` default). Exit fullscreen — slider disappears.
 
+### Forex Factory calendar drawer in the status bar
+
+**Request:** a Forex Factory widget somewhere at the bottom so market events are
+one click away.
+
+**Files changed:** `bin/serve.js`, `src/forexfactory.ts` (new), `src/main.ts`,
+`index.html`, `styles.css`
+- `/api/ff-calendar?week=this|next` proxies
+  `nfs.faireconomy.media/ff_calendar_{this,next}week.json` server-side (no CORS,
+  no third-party relay) and caches each week for 5 minutes. The next-week file
+  is published late, so an upstream 404 is returned as `[]` instead of making
+  the widget look broken.
+- Status bar gets a `📅 Forex Factory` button; the gold badge shows the next
+  high/medium event (`USD 11:00 · Medium`) and refreshes even while the drawer
+  is closed.
+- Drawer docks above the status bar: This week / Next week tabs, refresh,
+  currency and impact filters, sticky day headers, local-time stamps, and
+  actual/forecast/previous columns (actual in gold). Past rows dim. Mobile
+  becomes a bottom sheet with the value columns hidden.
+- All DOM is built with `createElement`, so feed titles can never inject HTML.
+  Escape, the × button, and outside clicks close it.
+
+**Verify:** open the drawer on localhost:8080 — 75 events for the current week
+render under day headers; High filter narrows to 5 and USD to 24; Next week
+shows "not published yet" rather than an error; close/Escape works.
+

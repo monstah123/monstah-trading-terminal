@@ -538,6 +538,170 @@ footer kbd {
   font-size: 10px;
 }
 #statusText { color: var(--text-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.statusbar-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 18px;
+  padding: 0 7px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--input-bg);
+  color: var(--text-dim);
+  font-size: 10px;
+  line-height: 1;
+  cursor: pointer;
+  flex: none;
+}
+.statusbar-btn:hover, .statusbar-btn.pressed {
+  border-color: var(--accent);
+  background: rgba(41, 98, 255, 0.16);
+  color: var(--text);
+}
+.ff-next {
+  max-width: 155px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--gold);
+  font-variant-numeric: tabular-nums;
+}
+
+/* -- Forex Factory economic-calendar drawer -- */
+.ff-panel {
+  position: fixed;
+  left: 50%;
+  bottom: calc(var(--statusbar-h, 24px) + 8px);
+  transform: translateX(-50%);
+  width: min(1080px, calc(100vw - 16px));
+  height: min(46vh, 430px);
+  display: none;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  box-shadow: 0 18px 55px rgba(0, 0, 0, 0.62);
+  z-index: 6200;
+}
+.ff-panel.open { display: flex; }
+.ff-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 9px;
+  border-bottom: 1px solid var(--border);
+}
+.ff-title { font-size: 11px; font-weight: 700; letter-spacing: 0.04em; text-transform: uppercase; color: var(--text); }
+.ff-title small { margin-left: 5px; font-size: 9px; font-weight: 500; letter-spacing: 0; text-transform: none; color: var(--muted); }
+.ff-week { display: flex; gap: 2px; margin-left: auto; }
+.ff-tab {
+  padding: 3px 7px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  font-size: 10px;
+}
+.ff-tab:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+.ff-tab.active { color: var(--accent); border-color: rgba(41, 98, 255, 0.45); background: rgba(41, 98, 255, 0.14); }
+.ff-icon-btn {
+  width: 22px;
+  height: 20px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+}
+.ff-icon-btn:hover { color: var(--text); background: rgba(255, 255, 255, 0.06); }
+.ff-link { font-size: 10px; color: var(--accent); text-decoration: none; white-space: nowrap; }
+.ff-link:hover { text-decoration: underline; }
+.ff-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.015);
+}
+.ff-filter-label { margin-right: 2px; font-size: 9px; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); }
+.ff-filter {
+  padding: 2px 6px;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: none;
+  color: var(--muted);
+  font-size: 9px;
+  line-height: 1.4;
+}
+.ff-filter:hover { color: var(--text); background: rgba(255, 255, 255, 0.05); }
+.ff-filter.active { color: var(--text); border-color: var(--border); background: var(--input-bg); }
+.ff-filter.impact-high.active { color: var(--red); border-color: rgba(239, 83, 80, 0.45); }
+.ff-filter.impact-medium.active { color: #f7a600; border-color: rgba(247, 166, 0, 0.45); }
+.ff-filter.impact-low.active { color: var(--green); border-color: rgba(38, 166, 154, 0.45); }
+.ff-body { flex: 1; min-height: 0; overflow: auto; }
+.ff-day {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 5px 10px 4px;
+  background: var(--panel-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 9px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted-2);
+}
+.ff-row {
+  display: grid;
+  grid-template-columns: 46px 34px 12px minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  padding: 5px 10px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.035);
+  font-size: 11px;
+}
+.ff-row:hover { background: rgba(255, 255, 255, 0.035); }
+.ff-row.past { opacity: 0.52; }
+.ff-time { color: var(--text-dim); font-variant-numeric: tabular-nums; }
+.ff-ccy {
+  justify-self: start;
+  min-width: 28px;
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  color: var(--text-dim);
+  font-size: 9px;
+  font-weight: 700;
+  text-align: center;
+}
+.ff-impact { display: inline-flex; align-items: flex-end; gap: 1px; height: 10px; color: var(--muted); }
+.ff-impact i { width: 3px; height: 4px; border-radius: 1px; background: currentColor; opacity: 0.18; }
+.ff-impact i:nth-child(2) { height: 7px; }
+.ff-impact i:nth-child(3) { height: 10px; }
+.ff-impact.high { color: var(--red); }
+.ff-impact.medium { color: #f7a600; }
+.ff-impact.low { color: var(--green); }
+.ff-impact.holiday { color: var(--accent); }
+.ff-impact.high i, .ff-impact.medium i:nth-child(-n+2), .ff-impact.low i:first-child, .ff-impact.holiday i:first-child { opacity: 1; }
+.ff-event { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--text); }
+.ff-vals { display: flex; gap: 10px; white-space: nowrap; font-size: 10px; font-variant-numeric: tabular-nums; color: var(--muted); }
+.ff-vals b { margin-left: 3px; font-weight: 600; color: var(--text-dim); }
+.ff-vals .ff-actual b { color: var(--gold); }
+.ff-empty, .ff-loading, .ff-error { padding: 22px 14px; text-align: center; color: var(--muted); font-size: 11px; line-height: 1.5; }
+.ff-error { color: var(--red); }
+.ff-foot {
+  padding: 4px 9px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 9px;
+}
 
 /* hide default label */
 label[for="importFile"] { display: none; }
@@ -927,6 +1091,22 @@ header { z-index: 5500; }
   }
   footer.statusbar > .sep,
   footer.statusbar > span:not(#statusText) { display: none; }
+  .ff-next { display: none; }
+  .ff-panel {
+    left: 0;
+    right: 0;
+    bottom: calc(var(--statusbar-h, 22px) + 4px);
+    transform: none;
+    width: auto;
+    height: min(62vh, 520px);
+    border-radius: 10px 10px 0 0;
+  }
+  .ff-head { flex-wrap: wrap; }
+  .ff-title { width: 100%; }
+  .ff-week { margin-left: 0; }
+  .ff-link { margin-left: auto; }
+  .ff-row { grid-template-columns: 42px 30px 10px minmax(0, 1fr); gap: 6px; padding: 6px 8px; font-size: 11px; }
+  .ff-vals { display: none; }
 
   /* fullscreen on a phone: the floating rail would clip the pane header */
   body:has(.pane.fullscreen) #sideBar { display: none; }

@@ -9,6 +9,7 @@ import { PALETTE, WIDTHS, CLICK_COUNT } from "./drawtools.js";
 import type { ToolId } from "./drawtools.js";
 import { initWatchlist } from "./watchlist.js";
 import { initAlertsPanel } from "./alerts.js";
+import { initForexFactory } from "./forexfactory.js";
 import { initTheme, setTheme, themeId, THEMES } from "./theme.js";
 import type { PaneKind, Timeframe } from "./types.js";
 
@@ -1025,6 +1026,14 @@ const watchlist = initWatchlist({
 // ─── price alerts panel ───────────────────────────────────────────────
 const alertsBtn = document.getElementById("alertsBtn") as HTMLButtonElement;
 initAlertsPanel({ button: alertsBtn, onNotice: (msg) => setStatus(msg) });
+
+const ffBtn = document.getElementById("ffBtn") as HTMLButtonElement | null;
+if (ffBtn) {
+  initForexFactory({
+    button: ffBtn,
+    next: document.getElementById("ffNext"),
+  });
+}
 
 // ─── global Indicators button ─────────────────────────────────────────
 // Always-visible entry point: opens the same 51-indicator picker on the
