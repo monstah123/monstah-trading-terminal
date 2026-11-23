@@ -4,6 +4,10 @@ Every native chart pane has an **ƒx Ind** button in its header. Click it to ope
 the indicator picker:
 
 - **Search** filters by name, short name, or category.
+- **☆ / ★** on any row adds or removes it from **Favorites**. Starred indicators
+  are grouped at the top of the picker, and the **★** button in the picker header
+  switches to a favorites-only view. Favorites are saved globally in
+  `localStorage` (`multi-chart:ind-favorites`) and shared by every chart pane.
 - Click any row to **add** it to that chart; click it again to **remove** it.
 - Active indicators appear as chips under the pane header. Click the **×** on a
   chip to remove it without opening the picker.

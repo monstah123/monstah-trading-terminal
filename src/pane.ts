@@ -42,6 +42,26 @@ const TF_MS: Record<string, number> = {
   "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000,
 };
 
+// Favorites are global to the workspace (not per symbol/pane).
+const FAV_KEY = "multi-chart:ind-favorites";
+const FAV_EVENT = "multi-chart:favorites-changed";
+function favoriteIds(): Set<string> {
+  try {
+    const raw = window.localStorage.getItem(FAV_KEY);
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return new Set(parsed.filter((x): x is string => typeof x === "string" && indicatorById.has(x)));
+      }
+    }
+  } catch { /* storage blocked — start empty */ }
+  return new Set();
+}
+function saveFavoriteIds(ids: Set<string>): void {
+  try { window.localStorage.setItem(FAV_KEY, JSON.stringify([...ids])); } catch { /* ignore */ }
+  window.dispatchEvent(new Event(FAV_EVENT));
+}
+
 export class ChartPane {
   readonly id: number;
   readonly kind = "native" as const;
@@ -74,6 +94,9 @@ export class ChartPane {
   private legendEl!: HTMLElement;
   private indPanel: HTMLElement | null = null;
   private indSearch: HTMLInputElement | null = null;
+  /** picker filtered to starred indicators only */
+  private favOnly = false;
+  private onFavoritesChanged = (): void => { if (this.indPanel) this.renderIndicatorPanelList(); };
   /** user-edited parameter values per active indicator id */
   private paramsById = new Map<string, IndParams>();
   private indSettings: HTMLElement | null = null;
@@ -143,6 +166,7 @@ export class ChartPane {
     this.activeIds = indState.ids;
     this.paramsById = indState.params;
     this.buildDom();
+    window.addEventListener(FAV_EVENT, this.onFavoritesChanged);
     this.renderLegend();
     this.requestFitAndDraw();
     this.countdownTimer = window.setInterval(() => this.updateCountdown(), 1000);
@@ -811,12 +835,22 @@ export class ChartPane {
     head.className = "ind-panel-head";
     const title = document.createElement("span");
     title.textContent = `Indicators · ${INDICATOR_DEFS.length}`;
+    const favBtn = document.createElement("button");
+    favBtn.className = "ind-panel-fav" + (this.favOnly ? " active" : "");
+    favBtn.textContent = "★";
+    favBtn.title = "show favorites only";
+    favBtn.setAttribute("aria-label", "show favorites only");
+    favBtn.addEventListener("click", () => {
+      this.favOnly = !this.favOnly;
+      favBtn.classList.toggle("active", this.favOnly);
+      this.renderIndicatorPanelList();
+    });
     const close = document.createElement("button");
     close.className = "ind-panel-close";
     close.textContent = "×";
     close.title = "close indicator list";
     close.addEventListener("click", () => this.closeIndicatorPanel());
-    head.append(title, close);
+    head.append(title, favBtn, close);
 
     const searchWrap = document.createElement("div");
     searchWrap.className = "ind-panel-search";
@@ -824,43 +858,17 @@ export class ChartPane {
     search.type = "search";
     search.placeholder = "Search indicators…";
     search.setAttribute("aria-label", "search indicators");
-    search.addEventListener("input", () => this.filterIndicatorPanel(search.value));
+    search.addEventListener("input", () => this.renderIndicatorPanelList());
     searchWrap.append(search);
 
     const body = document.createElement("div");
     body.className = "ind-panel-body";
-    for (const cat of INDICATOR_CATEGORIES) {
-      const defs = INDICATOR_DEFS.filter((d) => d.category === cat);
-      if (defs.length === 0) continue;
-      const group = document.createElement("div");
-      group.className = "ind-group";
-      const gh = document.createElement("div");
-      gh.className = "ind-group-head";
-      gh.textContent = cat;
-      group.append(gh);
-      for (const def of defs) {
-        const item = document.createElement("button");
-        item.className = "ind-item";
-        item.dataset.id = def.id;
-        item.dataset.search = `${def.name} ${def.short} ${def.category}`.toLowerCase();
-        item.classList.toggle("active", this.activeIds.includes(def.id));
-        const dot = document.createElement("span");
-        dot.className = "ind-item-dot";
-        dot.style.background = def.kind === "overlay" ? "#2962ff" : "#9c27b0";
-        const name = document.createElement("span");
-        name.className = "ind-item-name";
-        name.textContent = def.name;
-        const badge = document.createElement("span");
-        badge.className = "ind-item-badge";
-        badge.textContent = def.kind === "overlay" ? "price" : "pane";
-        item.append(dot, name, badge);
-        item.addEventListener("click", () => this.toggleIndicator(def.id, item));
-        group.append(item);
-      }
-      body.append(group);
-    }
 
     panel.append(head, searchWrap, body);
+    // Fill the list first: the positioning pass below measures this real height.
+    this.indPanel = panel;
+    this.indSearch = search;
+    this.renderIndicatorPanelList();
     // Position the panel relative to the viewport (fixed) so it isn't clipped
     // by the pane's overflow:hidden. Align it under the indBtn, but keep it
     // inside the usable viewport (account for left rail/sidebar).
@@ -887,26 +895,96 @@ export class ChartPane {
       const lift = Math.min(pr.bottom - (window.innerHeight - margin), Math.max(0, pr.top - margin));
       if (lift > 0) panel.style.top = `${pr.top - lift}px`;
     }
-    this.indPanel = panel;
-    this.indSearch = search;
     window.setTimeout(() => search.focus(), 0);
     document.addEventListener("pointerdown", this.onDocPointerDown, true);
     document.addEventListener("keydown", this.onDocKeyDown, true);
     this.cb.onStatus(`${INDICATOR_DEFS.length} indicators — click any row to add or remove it`);
   }
 
-  private filterIndicatorPanel(query: string): void {
-    if (!this.indPanel) return;
-    const q = query.trim().toLowerCase();
-    for (const group of Array.from(this.indPanel.querySelectorAll<HTMLElement>(".ind-group"))) {
-      let visible = 0;
-      for (const item of Array.from(group.querySelectorAll<HTMLElement>(".ind-item"))) {
-        const hit = !q || (item.dataset.search ?? "").includes(q);
-        item.style.display = hit ? "" : "none";
-        if (hit) visible++;
+  /** Rebuild the picker list: starred indicators first, optional favorites-only view. */
+  private renderIndicatorPanelList(): void {
+    const body = this.indPanel?.querySelector<HTMLElement>(".ind-panel-body");
+    if (!body) return;
+    const q = (this.indSearch?.value ?? "").trim().toLowerCase();
+    const favs = favoriteIds();
+    const matches = (d: IndicatorDef) => !q || `${d.name} ${d.short} ${d.category}`.toLowerCase().includes(q);
+    const favDefs = INDICATOR_DEFS.filter((d) => favs.has(d.id) && matches(d));
+    body.textContent = "";
+
+    const addGroup = (label: string, defs: IndicatorDef[]) => {
+      if (defs.length === 0) return;
+      const group = document.createElement("div");
+      group.className = "ind-group";
+      const gh = document.createElement("div");
+      gh.className = "ind-group-head";
+      gh.textContent = label;
+      group.append(gh);
+      for (const def of defs) group.append(this.indicatorRow(def, favs));
+      body.append(group);
+    };
+
+    addGroup(`★ Favorites · ${favDefs.length}`, favDefs);
+    if (!this.favOnly) {
+      for (const cat of INDICATOR_CATEGORIES) {
+        addGroup(cat, INDICATOR_DEFS.filter((d) => d.category === cat && !favs.has(d.id) && matches(d)));
       }
-      group.style.display = visible > 0 ? "" : "none";
     }
+    if (body.childElementCount === 0) {
+      const empty = document.createElement("div");
+      empty.className = "ind-panel-empty";
+      empty.textContent = this.favOnly && favs.size === 0
+        ? "Star an indicator to save it here."
+        : "No indicators match your search.";
+      body.append(empty);
+    }
+  }
+
+  /** One picker row; the star is a nested span so the row itself stays one button. */
+  private indicatorRow(def: IndicatorDef, favs: Set<string>): HTMLElement {
+    const item = document.createElement("div");
+    item.className = "ind-item";
+    item.dataset.id = def.id;
+    item.dataset.search = `${def.name} ${def.short} ${def.category}`.toLowerCase();
+    item.classList.toggle("active", this.activeIds.includes(def.id));
+    item.setAttribute("role", "button");
+    item.tabIndex = 0;
+
+    const dot = document.createElement("span");
+    dot.className = "ind-item-dot";
+    dot.style.background = def.kind === "overlay" ? "#2962ff" : "#9c27b0";
+    const name = document.createElement("span");
+    name.className = "ind-item-name";
+    name.textContent = def.name;
+
+    const star = document.createElement("span");
+    const isFav = favs.has(def.id);
+    star.className = "ind-item-star" + (isFav ? " is-fav" : "");
+    star.textContent = isFav ? "★" : "☆";
+    star.title = isFav ? "remove from favorites" : "add to favorites";
+    star.setAttribute("aria-label", star.title);
+    star.setAttribute("role", "button");
+    star.tabIndex = 0;
+    const toggleFav = (e: Event) => {
+      e.stopPropagation();
+      const next = favoriteIds();
+      if (next.has(def.id)) next.delete(def.id); else next.add(def.id);
+      saveFavoriteIds(next);
+    };
+    star.addEventListener("click", toggleFav);
+    star.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleFav(e); }
+    });
+
+    const badge = document.createElement("span");
+    badge.className = "ind-item-badge";
+    badge.textContent = def.kind === "overlay" ? "price" : "pane";
+
+    item.append(dot, name, star, badge);
+    item.addEventListener("click", () => this.toggleIndicator(def.id, item));
+    item.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.toggleIndicator(def.id, item); }
+    });
+    return item;
   }
 
   private closeIndicatorPanel(): void {
@@ -2444,6 +2522,7 @@ export class ChartPane {
 
   /** Cleanup without notifying the host — used when converting pane kinds. */
   dispose(): void {
+    window.removeEventListener(FAV_EVENT, this.onFavoritesChanged);
     this.closeIndicatorPanel();
     this.closeIndicatorSettings();
     this.closeLiveFeed();

@@ -1180,6 +1180,30 @@ body.matrix-mode #watchlist .wl-add input:focus { outline: 1px solid #00ff66; }
   border-radius: 3px;
   padding: 0 3px;
 }
+.ind-item { cursor: pointer; }
+.ind-item:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.ind-item-star {
+  flex: none;
+  width: 14px;
+  text-align: center;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--muted);
+  cursor: pointer;
+}
+.ind-item-star:hover, .ind-item-star.is-fav { color: #ffb300; }
+.ind-item-star:focus-visible, .ind-panel-fav:focus-visible { outline: 1px solid var(--accent); }
+.ind-panel-fav {
+  border: 0;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  padding: 0 5px;
+  cursor: pointer;
+}
+.ind-panel-fav:hover, .ind-panel-fav.active { color: #ffb300; }
+.ind-panel-empty { padding: 14px 8px; font-size: 11px; text-align: center; color: var(--muted); }
 @media (max-width: 640px) {
   .ind-panel { top: 32px; width: calc(100% - 12px); }
   .ind-legend { min-height: 22px; }
