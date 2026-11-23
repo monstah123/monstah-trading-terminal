@@ -636,6 +636,9 @@ export class ChartPane {
                 const v = (rawParams as Record<string, unknown>)[param.key];
                 if (typeof v === typeof param.default) values[param.key] = v as IndParamValue;
               }
+              // Volume profiles used to grow from the right edge; flip saved
+              // profiles to the new left-side placement on first load.
+              if (id === "volprofile" && values.placeRight === true) values.placeRight = false;
               params.set(id, values);
             }
           }

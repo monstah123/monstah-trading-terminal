@@ -1322,7 +1322,7 @@ const OSCILLATORS: IndicatorDef[] = [
       boolParam("showVa", "Show Value Area", true),
       boolParam("showPoc", "Show POC Line", true),
       boolParam("showValues", "Show Volume Values", false),
-      boolParam("placeRight", "Align to Right Side", true),
+      boolParam("placeRight", "Align to Right Side", false),
     ],
     compute: (c, p) => {
       if (c.length === 0) return { plots: [], bands: [] };
@@ -1380,7 +1380,7 @@ const OSCILLATORS: IndicatorDef[] = [
           val: Math.max(lo, lo + vaLo * step),
           vaPercent,
           width: pvNum(p, "barWidth", 35) / 100,
-          placeRight: pvBool(p, "placeRight", true),
+          placeRight: pvBool(p, "placeRight", false),
           upColor: pvStr(p, "upColor", "rgba(8,153,129,0.32)"),
           downColor: pvStr(p, "downColor", "rgba(242,54,69,0.32)"),
           vaUpColor: pvStr(p, "vaUpColor", "rgba(8,153,129,0.80)"),
