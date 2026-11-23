@@ -879,6 +879,14 @@ export class ChartPane {
     panel.style.top = `${top}px`;
     panel.style.right = "auto";
     document.body.append(panel);
+    // If the button sits low in a pane, lift the dropdown so its bottom stays on
+    // screen — otherwise the last categories (Volatility, Volume, …) get cut off.
+    const margin = 8;
+    const pr = panel.getBoundingClientRect();
+    if (pr.bottom > window.innerHeight - margin) {
+      const lift = Math.min(pr.bottom - (window.innerHeight - margin), Math.max(0, pr.top - margin));
+      if (lift > 0) panel.style.top = `${pr.top - lift}px`;
+    }
     this.indPanel = panel;
     this.indSearch = search;
     window.setTimeout(() => search.focus(), 0);
