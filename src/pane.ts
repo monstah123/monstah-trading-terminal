@@ -9,12 +9,16 @@ import type { Candle, PaneKind, Timeframe } from "./types.js";
 import { MAX_BARS, YAHOO_POLL_MS } from "./constants.js";
 import { INDICATOR_DEFS, INDICATOR_CATEGORIES, indicatorById, DEFAULT_INDICATORS, defaultParams } from "./indicatorlib.js";
 import type { IndicatorDef, IndicatorOutput, IndParams, IndParamValue, Series } from "./indicatorlib.js";
-import { loadHistory, loadYahooRefresh, loadIbCandles, loadIbHistory, isBinanceSymbol, openBinanceKlineStream } from "./feed.js";
-import { listShapes, saveShapes, hitTest, drawShape, newShapeId, CLICK_COUNT, DRAG_TOOLS, SHAPES_EVENT } from "./drawtools.js";
+import { loadHistory, loadYahooRefresh, loadIbCandles, loadIbHistory, isBinanceSymbol, openBinanceKlineStream, normalizeCandles } from "./feed.js";
+import { listShapes, saveShapes, hitTest, drawShape, newShapeId, CLICK_COUNT, DRAG_TOOLS, SHAPES_EVENT, fibConfig, fmtRatio, FIB_COLORS } from "./drawtools.js";
 import { palette, matrixPalette, isMatrixSymbol, setMatrixSymbol } from "./theme.js";
 import type { Shape, ToolId, Anchor, DrawCtx } from "./drawtools.js";
 import { listAlerts, addAlert, removeAlert, checkPrice, ensureNotificationPermission } from "./alerts.js";
 import type { PriceAlert } from "./alerts.js";
+import {
+  TZ_EVENT, formatDate as formatChartDate, formatTime as formatChartTime,
+  offsetLong, offsetShort, openTimezoneMenu, prefLabel,
+} from "./timezone.js";
 
 export interface PaneCallbacks {
   onStatus: (msg: string) => void;
@@ -99,6 +103,10 @@ export class ChartPane {
   /** picker filtered to starred indicators only */
   private favOnly = false;
   private onFavoritesChanged = (): void => { if (this.indPanel) this.renderIndicatorPanelList(); };
+  private onTimezoneChanged = (): void => {
+    this.syncTimezoneButton();
+    this.requestFitAndDraw();
+  };
   /** keep every pane of the same symbol in sync when a drawing is added/removed */
   private onShapesChanged = (e: Event): void => {
     const sym = (e as CustomEvent<{ symbol?: string }>).detail?.symbol;
@@ -129,6 +137,7 @@ export class ChartPane {
   /** Snapshots of shapes removed by undo/eraser/clear/delete, newest last. */
   private redoStack: Shape[][] = [];
   private pending: Anchor[] = [];
+  private rectTouchDrag: { pointerId: number; anchor: Anchor; x: number; y: number } | null = null;
   private brushPts: Anchor[] | null = null;
   private brushLastPx: { x: number; y: number } | null = null;
   /** ID of the shape currently hovered for delete-button display */
@@ -142,28 +151,29 @@ export class ChartPane {
   private yahooPollTimer: number | null = null; // id returned by setInterval
   private ibPollTimer: number | null = null;
   private ibLastSync = 0;
-  /** FX live mode (Yahoo-sourced FX history can never give real OHLC today):
-   *  real candles aggregated client-side from the IB 1-minute bars (gateway
-   *  computes OHLC from live ticks). Real bars cover only the time this pane
-   *  has been open; flat Yahoo dashes show under them. Persisted per
-   *  symbol+timeframe in localStorage. */
+  /** Aggregate live IB 1-minute FX bars into the selected timeframe. */
   private fxLiveOnly = false;
   private fxBuckets: Map<number, Candle> = new Map();
   private fxSeenV: Map<number, number> = new Map();
   private flatBase: Candle[] | null = null;
   private countdownTimer: number | null = null;
   private countdownEl!: HTMLElement;
+  private timezoneBtn!: HTMLButtonElement;
   private priceZoom = 1;
   private priceOffset = 0;           // vertical pan offset (in price units)
   private priceDrag: { startY: number; startZoom: number } | null = null;
-  private pricePanDrag: { startY: number; startOffset: number } | null = null;
-  /** when true, plain left-drag pans vertically instead of horizontally */
+  private pricePanDrag: { startY: number; startOffset: number; range: number; height: number } | null = null;
+  /** when true, plain left-drag pans vertically only; Shift still pans time */
   private pricePanMode = false;
-  /** drag of an existing drawing (currently: long/short position box parts) */
+  /** drag of an existing drawing handle or position box part */
   private shapeDrag: {
-    kind: "move" | "entry" | "stop" | "target" | "extend";
+    kind: "move" | "entry" | "stop" | "target" | "extend"
+      | "profile-a" | "profile-b" | "ellipse-a" | "ellipse-b" | "circle-a" | "circle-b"
+      | "fib-a" | "fib-b" | "fib-right";
     id: string;
     startX: number;           // canvas-relative px at drag start
+    /** fib-right only: smallest canvas x the right edge may reach */
+    minX?: number;
     orig: Anchor[];           // anchors as they were at drag start
   } | null = null;
   /** drag-to-move for any other drawing (hline = vertical, vline = horizontal) */
@@ -174,6 +184,14 @@ export class ChartPane {
     startP: number;
     orig: Anchor[];
   } | null = null;
+  /** magnet mode: new drawing anchors snap to the nearest O/H/L/C */
+  private magnetOn = false;
+  /** line style chosen for the in-progress drawing (also drives its preview) */
+  private pendingLineStyle: NonNullable<Shape["lineStyle"]> | undefined;
+  /** pointer-down position and whether it moved enough to count as a drag,
+   *  so a plain click on a drawing can open its properties popup */
+  private pointerDownPos: { x: number; y: number } | null = null;
+  private pointerMoved = false;
   private lastError: string | null = null;
   private cb: PaneCallbacks;
 
@@ -187,6 +205,8 @@ export class ChartPane {
     this.buildDom();
     window.addEventListener(FAV_EVENT, this.onFavoritesChanged);
     window.addEventListener(SHAPES_EVENT, this.onShapesChanged);
+    window.addEventListener(TZ_EVENT, this.onTimezoneChanged);
+    this.syncTimezoneButton();
     this.renderLegend();
     this.requestFitAndDraw();
     this.countdownTimer = window.setInterval(() => this.updateCountdown(), 1000);
@@ -287,6 +307,15 @@ export class ChartPane {
     this.wrap.append(this.canvas);
     this.ctx = this.canvas.getContext("2d")!;
 
+    this.timezoneBtn = document.createElement("button");
+    this.timezoneBtn.type = "button";
+    this.timezoneBtn.className = "timezone-btn";
+    this.timezoneBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openTimezoneMenu(this.timezoneBtn);
+    });
+    this.wrap.append(this.timezoneBtn);
+
     // horizontal history slider — only shown in fullscreen (CSS)
     this.hscrollEl = document.createElement("div");
     this.hscrollEl.className = "pane-hscroll";
@@ -302,6 +331,7 @@ export class ChartPane {
     this.hscrollEl.append(this.hscrollInput);
     this.wrap.append(this.hscrollEl);
 
+    // Tooltip for date/time when hovering candles
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.canvas.addEventListener("pointerdown", this.onPointerDown);
     this.canvas.addEventListener("pointermove", this.onPointerMove);
@@ -310,7 +340,8 @@ export class ChartPane {
     this.canvas.addEventListener("pointerleave", this.onPointerLeave);
     this.canvas.addEventListener("dblclick", this.onDoubleClick);
     this.canvas.addEventListener("contextmenu", (e) => {
-      if (this.drawTool !== "cross" || (this.pending.length || this.brushPts) || this.overPriceAxis(e.clientX)) e.preventDefault();
+      if (this.drawTool !== "cross" || this.pending.length || this.brushPts || this.overPriceAxis(e.clientX)
+        || this.shapeIndexAt(e.clientX, e.clientY) >= 0) e.preventDefault();
     });
 
     this.resizeObs = new ResizeObserver(() => this.requestFitAndDraw());
@@ -354,7 +385,7 @@ export class ChartPane {
     try {
       const r = await loadHistory(this.symbol, this.timeframe);
       if (seq !== this.loadSeq) return;
-      this.candles = r.candles;
+      this.candles = normalizeCandles(r.candles);
       // Fit the initial zoom to what the feed actually returned. A fresh IB FX
       // session can contain fewer than 20 bars; with the old fixed 160-bar
       // default, wheel and drag had nothing to change and looked dead.
@@ -378,7 +409,12 @@ export class ChartPane {
       if (r.source === "binance") {
         this.startLiveFeed(seq);
       } else if (r.source === "ib") {
-        this.startIbPoll(seq);
+        const fxNow = /^[A-Za-z]{6}=X$/.test(this.symbol);
+        if (fxNow && ["1m", "5m", "15m", "30m", "1h", "4h"].includes(this.timeframe)) {
+          this.enterFxLiveMode();
+        } else {
+          this.startIbPoll(seq);
+        }
       } else {
         const fxNow = /^[A-Za-z]{6}=X$/.test(this.symbol);
         if (fxNow && ["1m", "5m", "15m", "30m", "1h"].includes(this.timeframe)) {
@@ -398,8 +434,18 @@ export class ChartPane {
     }
   }
 
-  private startLiveFeed(seq: number = this.loadSeq): void {
-    this.closeLiveFeed();
+  /** Re-fetch history and restart live feeds without losing zoom/pan. */
+  async reloadKeepingView(): Promise<void> {
+    const bars = this.visibleBars;
+    const offset = this.offsetBars;
+    await this.load();
+    const maxBars = Math.max(MIN_VISIBLE_BARS, this.candles.length);
+    this.visibleBars = Math.min(bars, maxBars);
+    this.offsetBars = Math.min(offset, this.futureBars);
+    this.draw();
+  }
+
+  private startLiveFeed(seq: number = this.loadSeq): void {    this.closeLiveFeed();
     try {
       this.wsHandle = openBinanceKlineStream(this.symbol, this.timeframe, (b) => {
         if (seq !== this.loadSeq) return;
@@ -490,7 +536,9 @@ export class ChartPane {
       const last = bars[bars.length - 1];
       checkPrice(symbol, last.c);
       this.draw();
-      const liveLabel = this.fxLiveOnly ? "LIVE ticks → real candles" : "LIVE";
+      const liveLabel = this.fxLiveOnly
+        ? last.delayed === true ? "DELAYED IB feed" : last.delayed === false ? "LIVE IB feed" : "IB feed type unknown"
+        : "IB";
       this.cb.onStatus(`IB ${symbol} ${tf} · ${liveLabel} · ${new Date(last.t).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false })}`);
     } catch (err) {
       if (stale()) return;
@@ -535,11 +583,7 @@ export class ChartPane {
     }
   }
 
-  /** FX intraday panes with no IB historical data permission: keep the Yahoo
-   *  last-price flats as a neutral dashed baseline and build REAL candles from
-   *  the IB 1-minute bars that the gateway computes from live ticks. Real
-   *  bars replace the covering flats by timestamp; everything is honest
-   *  OHLC (no invented ranges). */
+  /** Keep IB history as the baseline and replace its current bucket with live IB ticks. */
   private enterFxLiveMode(): void {
     this.fxLiveOnly = true;
     this.flatBase = this.candles.slice();
@@ -547,7 +591,7 @@ export class ChartPane {
     this.rebuildFxCandles();
     this.startIbPoll();
     this.cb.onStatus(
-      `${this.symbol} ${this.timeframe} · FX candles from IB live ticks · pre-session = Yahoo last-price reconstructed shape (not real range) · real candles build from this session`
+      `${this.symbol} ${this.timeframe} · FX candles from IB history and ticks`
     );
   }
 
@@ -608,8 +652,7 @@ export class ChartPane {
     this.saveFxLive();
   }
 
-  /** Cheap rebuild of the candle array: Yahoo baseline minus bars covered by
-   *  real live buckets, plus the live buckets themselves sorted by time. */
+  /** Replace historical bars covered by live buckets with the aggregated IB bars. */
   private rebuildFxCandles(): void {
     const tfMs = TF_MS[this.timeframe] ?? 60_000;
     const real = [...this.fxBuckets.values()];
@@ -666,14 +709,23 @@ export class ChartPane {
         this.fsBadge = document.createElement("div");
         this.fsBadge.className = "fs-badge";
         this.fsBadge.setAttribute("aria-hidden", "true");
-        document.body.append(this.fsBadge);
       }
+      const badgeHost = document.getElementById("fullscreenBadgeHost");
+      if (!badgeHost) throw new Error("Fullscreen badge host is missing from the top bar.");
+      badgeHost.hidden = false;
+      badgeHost.append(this.fsBadge);
       this.fsBadge.textContent = `${this.symbol}  ${this.timeframe}`;
-      this.fsBadge.style.display = "block";
     } else if (this.fsBadge) {
-      this.fsBadge.remove();
-      this.fsBadge = null;
+      this.removeFsBadge();
     }
+  }
+
+  private removeFsBadge(): void {
+    if (!this.fsBadge) return;
+    this.fsBadge.remove();
+    this.fsBadge = null;
+    const badgeHost = document.getElementById("fullscreenBadgeHost");
+    if (badgeHost && !badgeHost.querySelector(".fs-badge")) badgeHost.hidden = true;
   }
 
   // ─── indicators ────────────────────────────────────────────────────
@@ -1202,6 +1254,434 @@ export class ChartPane {
     return fallback;
   }
 
+  private openShapeProperties(shape: Shape, x: number, y: number): void {
+    const panel = document.createElement("div");
+    panel.className = "ind-panel ind-settings";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", "Drawing properties");
+    panel.addEventListener("pointerdown", (e) => e.stopPropagation());
+
+    const head = document.createElement("div");
+    head.className = "ind-panel-head";
+    const title = document.createElement("span");
+    title.textContent = `${shape.kind === "fib" ? "Fib retracement" : shape.kind} · Properties`;
+    const close = document.createElement("button");
+    close.className = "ind-panel-close";
+    close.type = "button";
+    close.textContent = "×";
+    close.title = "close properties";
+    head.append(title, close);
+
+    const body = document.createElement("div");
+    body.className = "ind-settings-body";
+    const updateShape = (update: (current: Shape) => void): void => {
+      const current = this.shapes.find((item) => item.id === shape.id);
+      if (!current) return;
+      update(current);
+      saveShapes(this.symbol, this.timeframe, this.shapes);
+      this.requestFitAndDraw();
+    };
+
+    const makeColorRow = (
+      labelText: string,
+      ariaLabel: string,
+      initialColor: string,
+      apply: (current: Shape, value: string) => void,
+    ): HTMLDivElement => {
+      const row = document.createElement("div");
+      row.className = "ind-param-row";
+      const label = document.createElement("label");
+      label.className = "ind-param-label";
+      label.textContent = labelText;
+      const input = document.createElement("input");
+      input.className = "ind-param-color";
+      input.type = "color";
+      input.value = this.hexColor(initialColor, "#2962ff");
+      input.setAttribute("aria-label", ariaLabel);
+      input.addEventListener("input", () => updateShape((current) => apply(current, input.value)));
+      row.append(label, input);
+      return row;
+    };
+
+    const colorRow = makeColorRow(
+      "Color",
+      "Drawing color",
+      shape.color,
+      (current, value) => { current.color = value; },
+    );
+
+    const makeCheckRow = (
+      labelText: string,
+      ariaLabel: string,
+      checked: boolean,
+      apply: (current: Shape, value: boolean) => void,
+    ): HTMLDivElement => {
+      const row = document.createElement("div");
+      row.className = "ind-param-row";
+      const label = document.createElement("label");
+      label.className = "ind-param-label";
+      label.textContent = labelText;
+      const input = document.createElement("input");
+      input.type = "checkbox";
+      input.checked = checked;
+      input.setAttribute("aria-label", ariaLabel);
+      input.addEventListener("change", () => updateShape((current) => apply(current, input.checked)));
+      row.append(label, input);
+      return row;
+    };
+
+    const isFib = shape.kind === "fib";
+    /** Replace a fib's levels/colors/widths/visibility, staying sorted by ratio. */
+    const writeFibLevels = (
+      current: Shape,
+      levels: number[],
+      colors: string[],
+      widths: number[],
+      hidden: boolean[],
+    ): void => {
+      const entries = levels.map((level, i) => ({
+        level,
+        color: colors[i] ?? FIB_COLORS[i % FIB_COLORS.length] ?? current.color,
+        width: widths[i] ?? 1,
+        hidden: hidden[i] === true,
+      }));
+      entries.sort((a, b) => a.level - b.level);
+      current.fibLevels = entries.map((e) => e.level);
+      current.fibColors = entries.map((e) => e.color);
+      current.fibWidths = entries.map((e) => e.width);
+      current.fibHidden = entries.map((e) => e.hidden);
+    };
+
+    const fibLevelsBox = document.createElement("div");
+    const fibAddRow = document.createElement("div");
+    const renderFibLevels = (): void => {
+      fibLevelsBox.replaceChildren();
+      const current = this.shapes.find((item) => item.id === shape.id);
+      if (!current) return;
+      const cfg = fibConfig(current);
+      cfg.levels.forEach((lv, index) => {
+        const row = document.createElement("div");
+        row.className = "ind-param-row fib-level-row";
+
+        // checkbox: ticked = level shown, unticked = level removed from the chart
+        const check = document.createElement("label");
+        check.className = "fib-level-check";
+        const toggle = document.createElement("input");
+        toggle.type = "checkbox";
+        toggle.checked = !cfg.hidden[index];
+        toggle.title = `show / hide ${fmtRatio(lv)} level`;
+        toggle.setAttribute("aria-label", `Show Fibonacci ${fmtRatio(lv)} level`);
+        toggle.addEventListener("change", () => {
+          updateShape((item) => {
+            const live = fibConfig(item);
+            const hidden = [...live.hidden];
+            hidden[index] = !toggle.checked;
+            item.fibHidden = hidden;
+          });
+        });
+        const name = document.createElement("span");
+        name.textContent = fmtRatio(lv);
+        check.append(toggle, name);
+
+        const color = document.createElement("input");
+        color.className = "ind-param-color";
+        color.type = "color";
+        color.value = this.hexColor(cfg.colors[index] ?? current.color, "#2962ff");
+        color.setAttribute("aria-label", `Fibonacci ${fmtRatio(lv)} level color`);
+        color.addEventListener("input", () => updateShape((item) => {
+          const live = fibConfig(item);
+          const colors = [...live.colors];
+          colors[index] = color.value;
+          item.fibColors = colors;
+        }));
+
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "fib-level-remove";
+        remove.textContent = "×";
+        remove.title = `delete ${fmtRatio(lv)} level`;
+        remove.setAttribute("aria-label", `Delete Fibonacci ${fmtRatio(lv)} level`);
+        remove.disabled = cfg.levels.length <= 1;
+        remove.addEventListener("click", () => {
+          updateShape((item) => {
+            const live = fibConfig(item);
+            writeFibLevels(
+              item,
+              live.levels.filter((_, i) => i !== index),
+              live.colors.filter((_, i) => i !== index),
+              live.widths.filter((_, i) => i !== index),
+              live.hidden.filter((_, i) => i !== index),
+            );
+          });
+          renderFibLevels();
+        });
+
+        row.append(check, color, remove);
+        fibLevelsBox.append(row);
+      });
+    };
+
+    if (isFib) {
+      renderFibLevels();
+
+      fibAddRow.className = "ind-param-row fib-level-add-row";
+      const addLabel = document.createElement("label");
+      addLabel.className = "ind-param-label";
+      addLabel.textContent = "Add level";
+      const addInput = document.createElement("input");
+      addInput.className = "ind-param-input";
+      addInput.type = "number";
+      addInput.step = "0.001";
+      addInput.placeholder = "0.786";
+      addInput.setAttribute("aria-label", "New Fibonacci level ratio");
+      const addButton = document.createElement("button");
+      addButton.type = "button";
+      addButton.className = "fib-level-add";
+      addButton.textContent = "+";
+      addButton.title = "add Fibonacci level";
+      addButton.setAttribute("aria-label", "Add Fibonacci level");
+      const addLevel = (): void => {
+        const value = Number(addInput.value);
+        if (addInput.value.trim() === "" || !Number.isFinite(value)) {
+          addInput.focus();
+          return;
+        }
+        const level = Math.round(value * 10000) / 10000;
+        if (level < -100 || level > 100) {
+          addInput.value = "";
+          addInput.focus();
+          return;
+        }
+        const current = this.shapes.find((item) => item.id === shape.id);
+        if (!current) return;
+        const live = fibConfig(current);
+        if (live.levels.some((lv) => Math.abs(lv - level) < 1e-9)) {
+          addInput.value = "";
+          addInput.focus();
+          return;
+        }
+        updateShape((item) => {
+          const cfg = fibConfig(item);
+          const nextWidth = cfg.widths[0] ?? item.width;
+          // prefer a palette color that is not in use yet, so added levels stand out
+          const used = new Set(cfg.colors.map((c) => c.toLowerCase()));
+          const free = FIB_COLORS.find((c) => !used.has(c.toLowerCase()));
+          writeFibLevels(
+            item,
+            [...cfg.levels, level],
+            [...cfg.colors, free ?? FIB_COLORS[cfg.levels.length % FIB_COLORS.length] ?? item.color],
+            [...cfg.widths, nextWidth],
+            [...cfg.hidden, false],
+          );
+        });
+        addInput.value = "";
+        addInput.focus();
+        renderFibLevels();
+      };
+      addButton.addEventListener("click", addLevel);
+      addInput.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          addLevel();
+        }
+      });
+      fibAddRow.append(addLabel, addInput, addButton);
+    }
+    const profileColorRows = shape.kind === "volprofile"
+      ? [
+          makeColorRow(
+            "Up-volume bars",
+            "Up-volume bar color",
+            shape.profileUpColor ?? palette().volUp,
+            (current, value) => { current.profileUpColor = value; },
+          ),
+          makeColorRow(
+            "Down-volume bars",
+            "Down-volume bar color",
+            shape.profileDownColor ?? palette().volDown,
+            (current, value) => { current.profileDownColor = value; },
+          ),
+          makeColorRow(
+            "POC",
+            "POC color",
+            shape.pocColor ?? "#ffd200",
+            (current, value) => { current.pocColor = value; },
+          ),
+          makeColorRow(
+            "VAH",
+            "VAH color",
+            shape.vahColor ?? "#ffd200",
+            (current, value) => { current.vahColor = value; },
+          ),
+          makeColorRow(
+            "VAL",
+            "VAL color",
+            shape.valColor ?? "#ffd200",
+            (current, value) => { current.valColor = value; },
+          ),
+        ]
+      : [];
+
+    const profileRowsRow = document.createElement("div");
+    profileRowsRow.className = "ind-param-row";
+    const profileRowsLabel = document.createElement("label");
+    profileRowsLabel.className = "ind-param-label";
+    profileRowsLabel.textContent = "Bars";
+    const profileRows = document.createElement("input");
+    profileRows.className = "ind-param-input";
+    profileRows.type = "number";
+    profileRows.min = "1";
+    profileRows.max = "2000";
+    profileRows.step = "1";
+    profileRows.value = String(shape.rows ?? 500);
+    profileRows.setAttribute("aria-label", "Fixed range profile bars");
+    profileRows.addEventListener("change", () => {
+      const value = Number(profileRows.value);
+      if (!Number.isFinite(value)) {
+        profileRows.value = String(this.shapes.find((item) => item.id === shape.id)?.rows ?? 500);
+        return;
+      }
+      const nextRows = Math.max(1, Math.min(2000, Math.round(value)));
+      profileRows.value = String(nextRows);
+      updateShape((current) => { current.rows = nextRows; });
+    });
+    profileRowsRow.append(profileRowsLabel, profileRows);
+
+    const widthRow = document.createElement("div");
+    widthRow.className = "ind-param-row";
+    const widthLabel = document.createElement("label");
+    widthLabel.className = "ind-param-label";
+    widthLabel.textContent = "Width";
+    const width = document.createElement("input");
+    width.className = "ind-param-input";
+    width.type = "number";
+    width.min = "1";
+    width.max = "12";
+    width.step = "1";
+    width.value = String(shape.width);
+    width.setAttribute("aria-label", "Drawing width");
+    width.addEventListener("change", () => {
+      const value = Number(width.value);
+      const current = this.shapes.find((item) => item.id === shape.id);
+      if (!current) return;
+      if (!Number.isFinite(value)) {
+        width.value = String(current.width);
+        return;
+      }
+      const nextWidth = Math.max(1, Math.min(12, Math.round(value)));
+      width.value = String(nextWidth);
+      updateShape((item) => {
+        item.width = nextWidth;
+        if (item.kind === "fib") item.fibWidths = fibConfig(item).levels.map(() => nextWidth);
+      });
+    });
+    widthRow.append(widthLabel, width);
+
+    const lineStyleKinds: ToolId[] = ["line", "hline", "vline", "arrow", "trend", "ray", "fib"];
+    const styleRow = document.createElement("div");
+    styleRow.className = "ind-param-row";
+    const styleLabel = document.createElement("label");
+    styleLabel.className = "ind-param-label";
+    styleLabel.textContent = shape.kind === "fib" ? "Levels line" : "Line style";
+    const style = document.createElement("select");
+    style.className = "ind-param-input";
+    for (const value of ["solid", "dashed", "dotted", "dashdot"] as const) {
+      const option = document.createElement("option");
+      option.value = value;
+      option.textContent = value === "dashdot" ? "Dash-dot" : value[0].toUpperCase() + value.slice(1);
+      style.append(option);
+    }
+    style.value = shape.lineStyle ?? (shape.kind === "hline" || shape.kind === "vline" ? "dashed" : "solid");
+    style.setAttribute("aria-label", "Drawing line style");
+    style.addEventListener("change", () => {
+      updateShape((current) => { current.lineStyle = style.value as NonNullable<Shape["lineStyle"]>; });
+    });
+    styleRow.append(styleLabel, style);
+
+    const lockRow = document.createElement("div");
+    lockRow.className = "ind-param-row";
+    const lockLabel = document.createElement("label");
+    lockLabel.className = "ind-param-label";
+    lockLabel.textContent = "Lock drawing";
+    const locked = document.createElement("input");
+    locked.type = "checkbox";
+    locked.checked = shape.locked === true;
+    locked.setAttribute("aria-label", "Lock drawing");
+    lockRow.append(lockLabel, locked);
+
+    if (shape.kind === "volprofile") body.append(profileRowsRow, ...profileColorRows);
+    else if (isFib) {
+      const levelsHead = document.createElement("div");
+      levelsHead.className = "fib-levels-head";
+      levelsHead.textContent = "Levels";
+      body.append(levelsHead, fibLevelsBox, fibAddRow);
+    } else body.append(colorRow);
+    body.append(widthRow);
+    if (isFib) {
+      body.append(
+        makeCheckRow("Price labels", "Show fibonacci price labels", shape.fibLabels !== false,
+          (current, value) => { current.fibLabels = value; }),
+        makeCheckRow("Background", "Show fibonacci background bands", shape.fibBackground === true,
+          (current, value) => { current.fibBackground = value; }),
+        makeCheckRow("Reverse", "Reverse fibonacci direction", shape.fibReverse === true,
+          (current, value) => { current.fibReverse = value; }),
+        makeCheckRow("Extend left", "Extend fibonacci levels left", shape.fibExtendLeft === true,
+          (current, value) => { current.fibExtendLeft = value; }),
+        makeCheckRow("Extend right", "Extend fibonacci levels right", shape.fibExtendRight === true,
+          (current, value) => { current.fibExtendRight = value; }),
+      );
+    }
+    if (lineStyleKinds.includes(shape.kind)) body.append(styleRow);
+    body.append(lockRow);
+    const foot = document.createElement("div");
+    foot.className = "ind-settings-foot";
+    const deleteButton = document.createElement("button");
+    deleteButton.className = "drawing-delete";
+    deleteButton.type = "button";
+    deleteButton.textContent = "Delete";
+    deleteButton.setAttribute("aria-label", `Delete ${shape.kind} drawing`);
+    deleteButton.disabled = shape.locked === true;
+    locked.addEventListener("change", () => {
+      updateShape((current) => { current.locked = locked.checked; });
+      deleteButton.disabled = locked.checked;
+    });
+    foot.append(deleteButton);
+    panel.append(head, body, foot);
+    document.body.append(panel);
+    const left = Math.max(8, Math.min(x + 8, window.innerWidth - panel.offsetWidth - 8));
+    const top = Math.max(8, Math.min(y + 8, window.innerHeight - panel.offsetHeight - 8));
+    panel.style.left = `${left}px`;
+    panel.style.top = `${top}px`;
+
+    const closePanel = (): void => {
+      document.removeEventListener("pointerdown", onOutside, true);
+      document.removeEventListener("keydown", onEscape, true);
+      panel.remove();
+    };
+    deleteButton.addEventListener("click", () => {
+      const index = this.shapes.findIndex((item) => item.id === shape.id);
+      if (index >= 0 && !this.shapes[index].locked) {
+        this.rememberForRedo();
+        this.shapes.splice(index, 1);
+        saveShapes(this.symbol, this.timeframe, this.shapes);
+        if (this.hoveredShapeId === shape.id) this.hoveredShapeId = null;
+        this.requestFitAndDraw();
+      }
+      closePanel();
+    });
+    const onOutside = (event: PointerEvent): void => {
+      if (!panel.contains(event.target as Node)) closePanel();
+    };
+    const onEscape = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") closePanel();
+    };
+    close.addEventListener("click", closePanel);
+    window.setTimeout(() => {
+      document.addEventListener("pointerdown", onOutside, true);
+      document.addEventListener("keydown", onEscape, true);
+    }, 0);
+  }
+
   /** Apply one edited parameter and refresh everything that depends on it. */
   private setIndicatorParam(id: string, key: string, value: IndParamValue): void {
     const def = indicatorById.get(id);
@@ -1381,8 +1861,7 @@ export class ChartPane {
     const bodyW = Math.max(2, step * 0.72);
     for (let i = 0; i < slice.length; i++) {
       const c = slice[i];
-      // zero-range bars (spot FX has no traded range on Yahoo last-price data):
-      // draw a muted full-width dash instead of a green "dot"
+      // Draw flat bars as a muted full-width dash instead of a green "dot".
       const flat = c.o === c.h && c.h === c.l && c.l === c.c;
       if (flat) {
         ctx.save();
@@ -1521,6 +2000,79 @@ export class ChartPane {
     const dctx = this.buildDrawCtx(ctx, this.geom);
     for (const s of this.shapes) drawShape(s, dctx);
 
+    const hoveredProfile = this.shapes.find(s => s.id === this.hoveredShapeId && s.kind === "volprofile" && s.b && !s.locked);
+    if (hoveredProfile?.b) {
+      const handleY = (dctx.priceToY(hoveredProfile.a.p) + dctx.priceToY(hoveredProfile.b.p)) / 2;
+      ctx.save();
+      ctx.fillStyle = "#2962ff";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      for (const anchor of [hoveredProfile.a, hoveredProfile.b]) {
+        ctx.beginPath();
+        ctx.arc(dctx.timeToX(anchor.t), handleY, 5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    const hoveredGeometry = this.shapes.find(
+      s => s.id === this.hoveredShapeId && (s.kind === "ellipse" || s.kind === "circle") && s.b && !s.locked,
+    );
+    if (hoveredGeometry?.b) {
+      ctx.save();
+      ctx.fillStyle = "#2962ff";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      for (const anchor of [hoveredGeometry.a, hoveredGeometry.b]) {
+        ctx.beginPath();
+        ctx.arc(dctx.timeToX(anchor.t), dctx.priceToY(anchor.p), 4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
+    // fib: anchors stay hidden until hovered/dragged — drag one sideways to set the width
+    const activeFib = this.shapes.find(
+      s => (s.id === this.hoveredShapeId || s.id === this.shapeDrag?.id)
+        && s.kind === "fib" && s.b && !s.locked,
+    );
+    if (activeFib?.b) {
+      ctx.save();
+      ctx.fillStyle = "#2962ff";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1.5;
+      for (const anchor of [activeFib.a, activeFib.b]) {
+        ctx.beginPath();
+        ctx.arc(dctx.timeToX(anchor.t), dctx.priceToY(anchor.p), 4.5, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+      // right-edge width grip: drag in/out to choose how far the levels run
+      if (activeFib.fibExtendRight !== true) {
+        const rightT = activeFib.fibRightT !== undefined && Number.isFinite(activeFib.fibRightT)
+          ? activeFib.fibRightT
+          : Math.max(activeFib.a.t, activeFib.b.t);
+        const rx = Math.min(dctx.right, dctx.timeToX(rightT));
+        const yA = dctx.priceToY(activeFib.a.p);
+        const yB = dctx.priceToY(activeFib.b.p);
+        const top = Math.min(yA, yB), bot = Math.max(yA, yB), mid = (top + bot) / 2;
+        ctx.strokeStyle = "rgba(41,98,255,0.35)";
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(rx, top); ctx.lineTo(rx, bot); ctx.stroke();
+        const gh = 26, gw = 5;
+        ctx.fillStyle = "#2962ff";
+        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(rx - gw / 2, mid - gh / 2, gw, gh, 2.5);
+        ctx.fill();
+        ctx.stroke();
+      }
+      ctx.restore();
+    }
+
     // draw delete button on hovered shape
     if (this.hoveredShapeId && this.crosshair.x !== null && this.crosshair.y !== null) {
       const hoveredShape = this.shapes.find(s => s.id === this.hoveredShapeId);
@@ -1562,7 +2114,7 @@ export class ChartPane {
     const previewPts: Anchor[] | null =
       this.brushPts && this.brushPts.length > 1 ? this.brushPts
         : this.pending.length > 0 && this.crosshair.x !== null && this.crosshair.y !== null
-          ? [...this.pending, { t: this.timeAtX(this.crosshair.x) ?? 0, p: this.priceAtY(this.crosshair.y) }]
+          ? [...this.pending, this.anchorAt(this.crosshair.x, this.crosshair.y)]
           : null;
     if (previewPts && previewPts.length > 1) {
       drawShape(
@@ -1574,6 +2126,7 @@ export class ChartPane {
           pts: previewPts,
           color: this.strokeColor,
           width: this.strokeWidth,
+          lineStyle: this.pendingLineStyle,
         },
         dctx,
       );
@@ -1657,6 +2210,50 @@ export class ChartPane {
         ctx.fillStyle = P.legendText;
         ctx.fillText(fmtPrice(v), right + 4, y);
       }
+      if (this.drawTool === "cross" && y !== null && y >= top && y <= priceBot && x >= left && x <= right) {
+        const t = this.timeAtX(x);
+        if (t !== null) {
+          const intraday = ["1m", "5m", "15m", "30m", "1h", "4h"].includes(this.timeframe);
+          const day = formatChartDate(t, { weekday: "short", month: "short", day: "numeric" });
+          const time = formatChartTime(t);
+          let label = intraday
+            ? `${day} ${time}`
+            : formatChartDate(t, { year: "numeric", month: "short", day: "numeric" });
+
+          ctx.save();
+          ctx.font = "10px sans-serif";
+          let axisRight = right;
+          const countdown = this.candleCountdown();
+          if (countdown) {
+            const text = `O ${fmtClock(countdown.o)} · C ${fmtClock(countdown.c)} · ⏳ ${fmtCountdown(Math.ceil(countdown.remain / 1000))}`;
+            const beforeCountdown = right - ctx.measureText(text).width - 20;
+            if (beforeCountdown - left >= 56) axisRight = beforeCountdown;
+          }
+          const maxWidth = Math.max(0, axisRight - left);
+          if (ctx.measureText(label).width + 14 > maxWidth) {
+            label = intraday
+              ? `${formatChartDate(t, { weekday: "short" })} ${time}`
+              : formatChartDate(t, { month: "short", day: "numeric" });
+          }
+          if (ctx.measureText(label).width + 14 > maxWidth) {
+            label = intraday
+              ? time
+              : formatChartDate(t, { month: "numeric", day: "numeric" });
+          }
+          const boxWidth = Math.min(maxWidth, ctx.measureText(label).width + 14);
+          if (boxWidth >= 28) {
+            const labelX = Math.max(left, Math.min(x - boxWidth / 2, axisRight - boxWidth));
+            const labelY = H - 20;
+            ctx.fillStyle = "#2962ff";
+            ctx.fillRect(labelX, labelY, boxWidth, 18);
+            ctx.fillStyle = "#ffffff";
+            ctx.textAlign = "center";
+            ctx.textBaseline = "middle";
+            ctx.fillText(label, labelX + boxWidth / 2, labelY + 9, boxWidth - 8);
+          }
+          ctx.restore();
+        }
+      }
     }
 
     this.updatePriceLabel();
@@ -1727,12 +2324,12 @@ export class ChartPane {
     ctx.restore();
 
     // Levels and their price-axis tags live outside the price-area clip.
-    const level = (price: number, label: string, color: string, dash: number[]) => {
+    const level = (price: number, label: string, color: string, dash: number[], width = 1) => {
       const y = yOf(price);
       if (y < top || y > priceBot) return;
       ctx.save();
       ctx.setLineDash(dash);
-      ctx.lineWidth = 1;
+      ctx.lineWidth = width;
       ctx.strokeStyle = color;
       ctx.beginPath(); ctx.moveTo(left, y); ctx.lineTo(right, y); ctx.stroke();
       ctx.setLineDash([]);
@@ -1750,7 +2347,7 @@ export class ChartPane {
       level(prof.vah, "VAH", prof.lineColor, [2, 3]);
       level(prof.val, "VAL", prof.lineColor, [2, 3]);
     }
-    if (prof.showPoc) level(prof.poc, "POC", prof.pocColor, []);
+    if (prof.showPoc) level(prof.poc, "POC", prof.pocColor, [], prof.pocWidth);
   }
 
   private fillBand(
@@ -1938,6 +2535,17 @@ export class ChartPane {
     return clientX >= rect.right - PRICE_AXIS_W - 2;
   }
 
+  private shapeIndexAt(clientX: number, clientY: number): number {
+    if (!this.geom) return -1;
+    const rect = this.canvas.getBoundingClientRect();
+    const point = { x: clientX - rect.left, y: clientY - rect.top };
+    const drawCtx = this.buildDrawCtx(this.ctx, this.geom);
+    for (let i = this.shapes.length - 1; i >= 0; i--) {
+      if (hitTest(point, this.shapes[i], drawCtx)) return i;
+    }
+    return -1;
+  }
+
   private onWheel = (e: WheelEvent): void => {
     e.preventDefault();
     if (this.overPriceAxis(e.clientX)) {
@@ -1952,8 +2560,23 @@ export class ChartPane {
     this.requestFitAndDraw();
   };
 
+  private beginPricePan(e: PointerEvent): void {
+    const lo = this.geom?.lo ?? 0, hi = this.geom?.hi ?? 1;
+    const rect = this.canvas.getBoundingClientRect();
+    this.pricePanDrag = {
+      startY: e.clientY,
+      startOffset: this.priceOffset,
+      range: Math.max(1e-9, hi - lo),
+      height: Math.max(1, rect.height),
+    };
+  }
+
   private onPointerDown = (e: PointerEvent): void => {
     this.pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+    if (e.button === 0) {
+      this.pointerDownPos = { x: e.clientX, y: e.clientY };
+      this.pointerMoved = false;
+    }
     if (this.pointers.size === 2) {
       // second finger: pinch-to-zoom on the time axis, like TradingView mobile
       const [a, b] = [...this.pointers.values()];
@@ -1964,6 +2587,7 @@ export class ChartPane {
       if (this.shapeDrag) { saveShapes(this.symbol, this.timeframe, this.shapes); this.shapeDrag = null; }
       if (this.moveDrag) { saveShapes(this.symbol, this.timeframe, this.shapes); this.moveDrag = null; }
       this.pending = [];
+      this.rectTouchDrag = null;
       this.brushPts = null;
       this.brushLastPx = null;
       e.preventDefault();
@@ -1972,7 +2596,7 @@ export class ChartPane {
     // Handle click on delete button first
     if (e.button === 0 && this.deleteBtnBounds) {
       const idx = this.shapes.findIndex(s => s.id === this.deleteBtnBounds!.shapeId);
-      if (idx >= 0) {
+      if (idx >= 0 && !this.shapes[idx].locked) {
         this.rememberForRedo();
         this.shapes.splice(idx, 1);
         saveShapes(this.symbol, this.timeframe, this.shapes);
@@ -1993,6 +2617,12 @@ export class ChartPane {
       return;
     }
     if (e.button === 2) {
+      const shapeIndex = this.shapeIndexAt(e.clientX, e.clientY);
+      if (shapeIndex >= 0) {
+        this.openShapeProperties(this.shapes[shapeIndex], e.clientX, e.clientY);
+        e.preventDefault();
+        return;
+      }
       if (this.pending.length || this.brushPts) { this.pending = []; this.brushPts = null; this.brushLastPx = null; this.requestFitAndDraw(); e.preventDefault(); }
       return;
     }
@@ -2011,6 +2641,27 @@ export class ChartPane {
       e.preventDefault();
       return;
     }
+    const profileHandle = this.pickVolumeProfileShape(e);
+    if (profileHandle) {
+      this.shapeDrag = profileHandle;
+      try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
+      e.preventDefault();
+      return;
+    }
+    const geometryHandle = this.pickGeometryShapeHandle(e);
+    if (geometryHandle) {
+      this.shapeDrag = geometryHandle;
+      try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
+      e.preventDefault();
+      return;
+    }
+    const fibHandle = this.pickFibShapeHandle(e);
+    if (fibHandle) {
+      this.shapeDrag = fibHandle;
+      try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
+      e.preventDefault();
+      return;
+    }
     // grabbing any other drawing moves it; empty chart space still pans
     const movable = this.pickMoveShape(e);
     if (movable) {
@@ -2019,19 +2670,167 @@ export class ChartPane {
       e.preventDefault();
       return;
     }
-    // left-drag on the chart body:
-    //   ↕ Pan mode ON  → vertical pan (drag the chart up/down)
-    //   shift held     → horizontal scroll (drag left/right), regardless of mode
-    //   ↕ Pan mode OFF → horizontal scroll (original behaviour)
+    // Click on a shape (not dragging) → open shape properties popup
+    if (this.hoveredShapeId && this.drawTool === "cross") {
+      const shapeIdx = this.shapes.findIndex(s => s.id === this.hoveredShapeId);
+      if (shapeIdx >= 0) {
+        this.openShapeProperties(this.shapes[shapeIdx], e.clientX, e.clientY);
+        e.preventDefault();
+        return;
+      }
+    }
+    // Body drag pans both axes by default. Shift always restricts the drag to
+    // time; Pan mode restricts an unmodified drag to the price axis.
     if (this.pricePanMode && !e.shiftKey) {
-      this.pricePanDrag = { startY: e.clientY, startOffset: this.priceOffset };
+      this.beginPricePan(e);
       try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
+      e.preventDefault();
       return;
     }
     this.dragStartX = e.clientX;
     this.dragStartScroll = this.offsetBars - this.futureBars;
+    if (!e.shiftKey) this.beginPricePan(e);
     try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
+    e.preventDefault();
   };
+
+  /** Pick either visible time-range handle on an unlocked fixed-range profile. */
+  private pickVolumeProfileShape(e: PointerEvent): {
+    kind: "profile-a" | "profile-b";
+    id: string;
+    startX: number;
+    orig: Anchor[];
+  } | null {
+    const g = this.geom;
+    if (!g) return null;
+    const d = this.buildDrawCtx(this.ctx, g);
+    const rect = this.canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const tolerance = e.pointerType === "touch" || e.pointerType === "pen" ? 16 : 8;
+
+    for (let i = this.shapes.length - 1; i >= 0; i--) {
+      const s = this.shapes[i];
+      if (s.locked || s.kind !== "volprofile" || !s.b) continue;
+      const handleY = (d.priceToY(s.a.p) + d.priceToY(s.b.p)) / 2;
+      const handles = [
+        { kind: "profile-a" as const, anchor: s.a },
+        { kind: "profile-b" as const, anchor: s.b },
+      ];
+      let closest: typeof handles[number] | null = null;
+      let closestDistance = tolerance;
+      for (const handle of handles) {
+        const distance = Math.hypot(x - d.timeToX(handle.anchor.t), y - handleY);
+        if (distance <= closestDistance) {
+          closest = handle;
+          closestDistance = distance;
+        }
+      }
+      if (closest) {
+        return {
+          kind: closest.kind,
+          id: s.id,
+          startX: x,
+          orig: [{ ...s.a }, { ...s.b }],
+        };
+      }
+    }
+    return null;
+  }
+
+  private pickGeometryShapeHandle(e: PointerEvent): {
+    kind: "ellipse-a" | "ellipse-b" | "circle-a" | "circle-b";
+    id: string;
+    startX: number;
+    orig: Anchor[];
+  } | null {
+    if (!this.geom) return null;
+    const d = this.buildDrawCtx(this.ctx, this.geom);
+    const rect = this.canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const tolerance = e.pointerType === "touch" || e.pointerType === "pen" ? 16 : 8;
+
+    for (let i = this.shapes.length - 1; i >= 0; i--) {
+      const s = this.shapes[i];
+      if (s.locked || (s.kind !== "ellipse" && s.kind !== "circle") || !s.b) continue;
+      const handles = [
+        { kind: `${s.kind}-a` as const, anchor: s.a },
+        { kind: `${s.kind}-b` as const, anchor: s.b },
+      ];
+      let closest: typeof handles[number] | null = null;
+      let closestDistance = tolerance;
+      for (const handle of handles) {
+        const distance = Math.hypot(x - d.timeToX(handle.anchor.t), y - d.priceToY(handle.anchor.p));
+        if (distance <= closestDistance) {
+          closest = handle;
+          closestDistance = distance;
+        }
+      }
+      if (closest) {
+        return {
+          kind: closest.kind,
+          id: s.id,
+          startX: x,
+          orig: [{ ...s.a }, { ...s.b }],
+        };
+      }
+    }
+    return null;
+  }
+
+  /** Grab a fib's anchors (swing) or its right-edge width grip. */
+  private pickFibShapeHandle(e: PointerEvent): {
+    kind: "fib-a" | "fib-b" | "fib-right";
+    id: string;
+    startX: number;
+    /** fib-right only: smallest canvas x the right edge may reach */
+    minX?: number;
+    orig: Anchor[];
+  } | null {
+    if (!this.geom) return null;
+    const d = this.buildDrawCtx(this.ctx, this.geom);
+    const rect = this.canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const touch = e.pointerType === "touch" || e.pointerType === "pen";
+    const tolerance = touch ? 16 : 8;
+    for (let i = this.shapes.length - 1; i >= 0; i--) {
+      const s = this.shapes[i];
+      if (s.locked || s.kind !== "fib" || !s.b) continue;
+      const handles = [
+        { kind: "fib-a" as const, anchor: s.a },
+        { kind: "fib-b" as const, anchor: s.b },
+      ];
+      for (const handle of handles) {
+        if (Math.hypot(x - d.timeToX(handle.anchor.t), y - d.priceToY(handle.anchor.p)) <= tolerance) {
+          return {
+            kind: handle.kind,
+            id: s.id,
+            startX: x,
+            orig: [{ ...s.a }, { ...s.b }],
+          };
+        }
+      }
+      // width grip sits at the middle of the right edge
+      if (s.fibExtendRight !== true) {
+        const edgeX = s.fibRightT !== undefined && Number.isFinite(s.fibRightT)
+          ? d.timeToX(s.fibRightT)
+          : Math.max(d.timeToX(s.a.t), d.timeToX(s.b.t));
+        const midY = (d.priceToY(s.a.p) + d.priceToY(s.b.p)) / 2;
+        if (Math.abs(x - edgeX) <= tolerance && Math.abs(y - midY) <= (touch ? 24 : 16)) {
+          return {
+            kind: "fib-right",
+            id: s.id,
+            startX: x,
+            minX: Math.max(d.left + 12, Math.min(d.timeToX(s.a.t), d.timeToX(s.b.t)) + 12),
+            orig: [{ ...s.a }, { ...s.b }],
+          };
+        }
+      }
+    }
+    return null;
+  }
 
   /** Hit-test an existing long/short position box under the pointer.
    *  Returns which part grabs the drag — all y's are canvas-relative pixels. */
@@ -2050,7 +2849,7 @@ export class ChartPane {
     const TOL = 6;
     for (let i = this.shapes.length - 1; i >= 0; i--) {
       const s = this.shapes[i];
-      if (s.kind !== "position") continue;
+      if (s.locked || s.kind !== "position") continue;
       const pts = s.pts;
       if (!pts || pts.length < 3) continue;
       const px = pts.map((a) => ({ x: d.timeToX(a.t), y: d.priceToY(a.p) }));
@@ -2101,7 +2900,7 @@ export class ChartPane {
     };
     for (let i = this.shapes.length - 1; i >= 0; i--) {
       const s = this.shapes[i];
-      if (s.kind === "position") continue; // handled by pickPositionShape
+      if (s.locked || s.kind === "position") continue; // positions use their own handle picker
       const pts = s.pts?.length ? s.pts : [s.a, ...(s.b ? [s.b] : [])];
       if (!pts.length) continue;
       const px = pts.map((a) => ({ x: d.timeToX(a.t), y: d.priceToY(a.p) }));
@@ -2135,17 +2934,44 @@ export class ChartPane {
       const dist = Math.max(1, Math.hypot(a.x - b.x, a.y - b.y));
       this.visibleBars = Math.max(MIN_VISIBLE_BARS, Math.min(600, Math.round(this.pinch.bars * (this.pinch.dist / dist))));
       this.crosshair = { x: null, y: null };
+      this.cb.onStatus(""); // clear status when pinch zooming
       this.requestFitAndDraw();
       return;
     }
     const rect = this.canvas.getBoundingClientRect();
     this.crosshair = { x: e.clientX - rect.left, y: e.clientY - rect.top };
+    if (this.pointerDownPos && !this.pointerMoved) {
+      const dx = e.clientX - this.pointerDownPos.x;
+      const dy = e.clientY - this.pointerDownPos.y;
+      if (dx * dx + dy * dy > 16) this.pointerMoved = true;
+    }
+    if (this.drawTool === "cross" && (this.dragStartX !== null || this.pricePanDrag)) {
+      this.hoveredShapeId = null;
+      this.deleteBtnBounds = null;
+      if (this.pricePanDrag) {
+        const dy = e.clientY - this.pricePanDrag.startY;
+        this.priceOffset = this.pricePanDrag.startOffset
+          - dy * (this.pricePanDrag.range / this.pricePanDrag.height) * 0.5;
+      }
+      if (this.dragStartX !== null) {
+        const dx = e.clientX - this.dragStartX;
+        const perBar = Math.max(1, (rect.width - PRICE_AXIS_W) / (this.visibleBars + this.futureBars));
+        const maxOffset = Math.max(0, this.candles.length - this.visibleBars);
+        const scroll = Math.max(-MAX_FUTURE_BARS, Math.min(maxOffset, this.dragStartScroll + dx / perBar));
+        this.offsetBars = Math.max(0, Math.round(scroll));
+        this.futureBars = Math.max(0, -Math.round(scroll));
+      }
+      this.canvas.style.cursor = "grabbing";
+      this.requestFitAndDraw();
+      return;
+    }
     let hoveredKind: ToolId | null = null;
 
     // Track hovered shape for delete button (only in cursor mode)
     if (this.drawTool === "cross" && this.geom) {
       const d = this.buildDrawCtx(this.ctx, this.geom);
       let hitId: string | null = null;
+      let hoveredLocked = false;
       let hitBtnBounds: { x: number; y: number; w: number; h: number; shapeId: string } | null = null;
       const btnSize = 18;
 
@@ -2165,7 +2991,8 @@ export class ChartPane {
 
         if (overShape || overBtn) {
           hitId = s.id;
-          if (overBtn) {
+          hoveredLocked = s.locked === true;
+          if (overBtn && !hoveredLocked) {
             hitBtnBounds = { x: btnX, y: btnY, w: btnSize, h: btnSize, shapeId: s.id };
           } else {
             hoveredKind = s.kind;
@@ -2178,23 +3005,24 @@ export class ChartPane {
       // Update cursor: pointer over delete button, move/size over a drawing
       if (hitBtnBounds) {
         this.canvas.style.cursor = "pointer";
+      } else if (hoveredLocked) {
+        this.canvas.style.cursor = "not-allowed";
       } else if (hoveredKind === "hline") {
         this.canvas.style.cursor = "ns-resize";
       } else if (hoveredKind === "vline") {
         this.canvas.style.cursor = "ew-resize";
       } else if (hitId) {
         this.canvas.style.cursor = "move";
-      } else if (this.pricePanMode) {
-        this.canvas.style.cursor = "grab";
       } else {
-        this.canvas.style.cursor = "default";
+        this.canvas.style.cursor = "grab";
       }
     }
 
     if (this.moveDrag) {
       this.hoveredShapeId = null;
       this.deleteBtnBounds = null;
-      this.canvas.style.cursor = "grabbing";
+      this.canvas.style.cursor = this.pointerMoved ? "grabbing" : "pointer";
+      if (!this.pointerMoved) return;
       const md = this.moveDrag;
       const idx = this.shapes.findIndex((s) => s.id === md.id);
       if (idx >= 0 && this.crosshair.x !== null && this.crosshair.y !== null) {
@@ -2229,6 +3057,7 @@ export class ChartPane {
     if (this.shapeDrag) {
       this.hoveredShapeId = null;
       this.deleteBtnBounds = null;
+      if (!this.pointerMoved) return;
       const sd = this.shapeDrag;
       const idx = this.shapes.findIndex((s) => s.id === sd.id);
       if (idx >= 0) {
@@ -2241,6 +3070,8 @@ export class ChartPane {
             const dt = t1 - t0;
             s.pts = sd.orig.map((a) => ({ t: a.t + dt, p: a.p }));
             s.a = { ...s.pts[0] };
+            // the right-edge grip travels with the drawing
+            if (s.kind === "fib" && s.fibRightT !== undefined) s.fibRightT += dt;
           }
         } else if (sd.kind === "extend") {
           // stretch the box's right edge across time, like TradingView's position tool
@@ -2251,6 +3082,65 @@ export class ChartPane {
           next[3] = { t: tNow === null ? next[3].t : Math.max(tNow, minT), p: next[3].p ?? next[0].p };
           s.pts = next;
           s.a = { ...next[0] };
+        } else if (sd.kind === "profile-a" || sd.kind === "profile-b") {
+          const tNow = this.crosshair.x !== null ? this.timeAtX(this.crosshair.x) : null;
+          if (tNow !== null && sd.orig.length >= 2) {
+            const a = { ...sd.orig[0] };
+            const b = { ...sd.orig[1] };
+            if (sd.kind === "profile-a") a.t = tNow;
+            else b.t = tNow;
+            s.a = a;
+            s.b = b;
+            s.pts = [a, b];
+          }
+        } else if (sd.kind === "fib-a" || sd.kind === "fib-b") {
+          if (this.crosshair.x !== null && this.crosshair.y !== null) {
+            const a = { ...sd.orig[0] };
+            const b = { ...sd.orig[1] };
+            const anchor = this.anchorAt(this.crosshair.x, this.crosshair.y);
+            const target = sd.kind === "fib-a" ? a : b;
+            target.t = anchor.t;
+            target.p = anchor.p;
+            s.a = a;
+            s.b = b;
+            s.pts = [a, b];
+          }
+        } else if (sd.kind === "fib-right") {
+          // stretch/pull the level lines' right edge without touching the levels
+          const xNow = this.crosshair.x;
+          if (xNow !== null) {
+            const minX = sd.minX ?? xNow;
+            const tNow = this.timeAtX(Math.max(xNow, minX));
+            if (tNow !== null) s.fibRightT = tNow;
+          }
+        } else if (
+          sd.kind === "ellipse-a" || sd.kind === "ellipse-b"
+          || sd.kind === "circle-a" || sd.kind === "circle-b"
+        ) {
+          const tNow = this.crosshair.x !== null ? this.timeAtX(this.crosshair.x) : null;
+          const pNow = this.crosshair.y !== null ? this.priceAtY(this.crosshair.y) : null;
+          if (tNow !== null && pNow !== null && sd.orig.length >= 2) {
+            const a = { ...sd.orig[0] };
+            const b = { ...sd.orig[1] };
+            if (sd.kind === "ellipse-a" || sd.kind === "circle-b") {
+              const anchor = sd.kind === "ellipse-a" ? a : b;
+              anchor.t = tNow;
+              anchor.p = pNow;
+            } else if (sd.kind === "circle-a") {
+              const dt = tNow - a.t;
+              const dp = pNow - a.p;
+              a.t = tNow;
+              a.p = pNow;
+              b.t += dt;
+              b.p += dp;
+            } else {
+              b.t = tNow;
+              b.p = pNow;
+            }
+            s.a = a;
+            s.b = b;
+            s.pts = [a, b];
+          }
         } else {
           const p = this.crosshair.y !== null ? this.priceAtY(this.crosshair.y) : pts[0].p;
           const k = sd.kind === "entry" ? 0 : sd.kind === "stop" ? 1 : 2;
@@ -2270,16 +3160,6 @@ export class ChartPane {
       this.requestFitAndDraw();
       return;
     }
-    if (this.pricePanDrag) {
-      this.hoveredShapeId = null;
-      this.deleteBtnBounds = null;
-      const dy = e.clientY - this.pricePanDrag.startY;
-      const lo = this.geom?.lo ?? 0, hi = this.geom?.hi ?? 1;
-      const span = Math.max(1e-9, hi - lo);
-      this.priceOffset = this.pricePanDrag.startOffset - dy * (span / this.canvas.height) * 0.5;
-      this.requestFitAndDraw();
-      return;
-    }
     if (this.drawTool === "cross" && this.dragStartX !== null) {
       this.hoveredShapeId = null;
       this.deleteBtnBounds = null;
@@ -2289,19 +3169,20 @@ export class ChartPane {
       if (hover) {
         this.canvas.style.cursor = hover.kind === "move" ? "move"
           : hover.kind === "extend" ? "ew-resize" : "ns-resize";
-      } else if (this.overPriceAxis(e.clientX)) {
-        this.canvas.style.cursor = "ns-resize";
-      } else if (!hoveredKind && !this.deleteBtnBounds) {
-        this.canvas.style.cursor = this.pricePanMode ? "grab" : "default";
+      } else if (this.pickVolumeProfileShape(e)) {
+        this.canvas.style.cursor = "ew-resize";
+      } else if (this.pickGeometryShapeHandle(e)) {
+        this.canvas.style.cursor = "nwse-resize";
+      } else {
+        const fibHandle = this.pickFibShapeHandle(e);
+        if (fibHandle) {
+          this.canvas.style.cursor = fibHandle.kind === "fib-right" ? "ew-resize" : "nwse-resize";
+        } else if (this.overPriceAxis(e.clientX)) {
+          this.canvas.style.cursor = "ns-resize";
+        } else if (!hoveredKind && !this.deleteBtnBounds) {
+          this.canvas.style.cursor = "grab";
+        }
       }
-    }
-    if (this.drawTool === "cross" && this.dragStartX !== null) {
-      const dx = e.clientX - this.dragStartX;
-      const perBar = Math.max(1, (rect.width - PRICE_AXIS_W) / (this.visibleBars + this.futureBars));
-      const maxOffset = Math.max(0, this.candles.length - this.visibleBars);
-      const scroll = Math.max(-MAX_FUTURE_BARS, Math.min(maxOffset, this.dragStartScroll + dx / perBar));
-      this.offsetBars = Math.max(0, Math.round(scroll));
-      this.futureBars = Math.max(0, -Math.round(scroll));
     }
     this.requestFitAndDraw();
   };
@@ -2315,10 +3196,33 @@ export class ChartPane {
         this.dragStartX = null;
         this.priceDrag = null;
         this.pricePanDrag = null;
+        this.pointerDownPos = null;
+        this.pointerMoved = false;
         this.requestFitAndDraw();
       }
       return;
     }
+    if (this.rectTouchDrag?.pointerId === e.pointerId) {
+      const drag = this.rectTouchDrag;
+      this.rectTouchDrag = null;
+      if (e.type === "pointerup") {
+        const distance = Math.hypot(e.clientX - drag.x, e.clientY - drag.y);
+        const rect = this.canvas.getBoundingClientRect();
+        const t = distance >= 8 ? this.timeAtX(e.clientX - rect.left) : null;
+        if (t !== null) {
+          this.pending = [];
+          this.commitDrawing("rect", [drag.anchor, { t, p: this.priceAtY(e.clientY - rect.top) }]);
+        }
+      } else {
+        this.pending = [];
+      }
+    }
+    const wasChartPan = this.dragStartX !== null || this.pricePanDrag !== null;
+    // a press + release without movement on a drawing is a click: open its
+    // properties popup. Real drags moved past the 4px threshold in pointermove.
+    const clickedShapeId = e.type === "pointerup" && !this.pointerMoved
+      ? (this.moveDrag?.id ?? this.shapeDrag?.id ?? null)
+      : null;
     if (this.brushPts && this.brushPts.length > 1) {
       const pts = this.brushPts;
       this.shapes.push({ id: newShapeId(), kind: "brush", a: pts[0], pts, color: this.strokeColor, width: this.strokeWidth, createdAt: Date.now() });
@@ -2338,6 +3242,15 @@ export class ChartPane {
       saveShapes(this.symbol, this.timeframe, this.shapes);
       this.moveDrag = null;
     }
+    this.pointerDownPos = null;
+    this.pointerMoved = false;
+    if (clickedShapeId) {
+      const shape = this.shapes.find((s) => s.id === clickedShapeId);
+      if (shape) this.openShapeProperties(shape, e.clientX, e.clientY);
+    }
+    if (wasChartPan && this.drawTool === "cross") {
+      this.canvas.style.cursor = this.overPriceAxis(e.clientX) ? "ns-resize" : "grab";
+    }
     this.requestFitAndDraw();
   };
 
@@ -2350,6 +3263,8 @@ export class ChartPane {
     this.dragStartX = null;
     this.priceDrag = null;
     this.pricePanDrag = null;
+    this.pointerDownPos = null;
+    this.pointerMoved = false;
     if (this.shapeDrag) { saveShapes(this.symbol, this.timeframe, this.shapes); this.shapeDrag = null; }
     if (this.moveDrag) { saveShapes(this.symbol, this.timeframe, this.shapes); this.moveDrag = null; }
     this.requestFitAndDraw();
@@ -2418,6 +3333,58 @@ export class ChartPane {
     return best;
   }
 
+  /** Magnet: snap a point to the nearest O/H/L/C of the candle under the cursor. */
+  private snapAnchor(x: number, y: number): Anchor | null {
+    const g = this.geom;
+    if (!g || g.slice.length === 0) return null;
+    const rawT = this.timeAtX(x);
+    if (rawT === null) return null;
+    const rawP = this.priceAtY(y);
+    let best: Candle | null = null;
+    let bestDt = Infinity;
+    for (const c of g.slice) {
+      const dt = Math.abs(c.t - rawT);
+      if (dt < bestDt) { bestDt = dt; best = c; }
+    }
+    if (!best) return null;
+    let nearest = best.c;
+    for (const p of [best.o, best.h, best.l, best.c]) {
+      if (Math.abs(p - rawP) < Math.abs(nearest - rawP)) nearest = p;
+    }
+    return { t: best.t, p: nearest };
+  }
+
+  /** Canvas point → anchor, honouring magnet mode when it is on. */
+  private anchorAt(x: number, y: number): Anchor {
+    const snapped = this.magnetOn ? this.snapAnchor(x, y) : null;
+    return snapped ?? { t: this.timeAtX(x) ?? 0, p: this.priceAtY(y) };
+  }
+
+  private commitDrawing(
+    kind: ToolId,
+    pts: Anchor[],
+    text?: string,
+    lineStyle?: "solid" | "dashed" | "dotted" | "dashdot",
+  ): void {
+    const shape: Shape = {
+      id: newShapeId(),
+      kind,
+      a: pts[0],
+      b: pts[1],
+      pts,
+      text,
+      color: this.strokeColor,
+      width: this.strokeWidth,
+      createdAt: Date.now(),
+    };
+    if (lineStyle) shape.lineStyle = lineStyle;
+    this.shapes.push(shape);
+    this.redoStack = [];
+    saveShapes(this.symbol, this.timeframe, this.shapes);
+    this.cb.onToolDone?.(this.id);
+    this.requestFitAndDraw();
+  }
+
   private handleToolPointerDown(e: PointerEvent): void {
     if (!this.geom) return;
     const rect = this.canvas.getBoundingClientRect();
@@ -2435,6 +3402,7 @@ export class ChartPane {
       }
       const d = this.buildDrawCtx(this.ctx, this.geom);
       for (let i = this.shapes.length - 1; i >= 0; i--) {
+        if (this.shapes[i].locked) continue;
         if (hitTest({ x, y }, this.shapes[i], d)) {
           this.rememberForRedo();
           this.shapes.splice(i, 1);
@@ -2445,11 +3413,12 @@ export class ChartPane {
       }
       return;
     }
-    const t = this.timeAtX(x), p = this.priceAtY(y);
-    if (t === null) return;
+    const rawT = this.timeAtX(x);
+    if (rawT === null) return;
+    const rawP = this.priceAtY(y);
 
     if (this.drawTool === "alert") {
-      const price = p;
+      const price = rawP;
       const alert = addAlert(this.symbol, price);
       ensureNotificationPermission();
       this.cb.onStatus(`🔔 Alert set: ${this.symbol} crosses ${fmtPrice(price)}`);
@@ -2459,45 +3428,49 @@ export class ChartPane {
     }
 
     if (DRAG_TOOLS.has(this.drawTool)) {
-      this.brushPts = [{ t, p }];
+      this.brushPts = [{ t: rawT, p: rawP }];
       try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
       this.requestFitAndDraw();
       return;
     }
 
-    const commit = (kind: ToolId, pts: Anchor[], text?: string): void => {
-      this.shapes.push({
-        id: newShapeId(),
-        kind,
-        a: pts[0],
-        b: pts[1],
-        pts,
-        text,
-        color: this.strokeColor,
-        width: this.strokeWidth,
-        createdAt: Date.now(),
-      });
-      this.redoStack = [];
-      saveShapes(this.symbol, this.timeframe, this.shapes);
-      this.cb.onToolDone?.(this.id);
-      this.requestFitAndDraw();
-    };
+    // click tools respect magnet mode (brush/alert stay freehand above)
+    const anchor = this.magnetOn ? (this.snapAnchor(x, y) ?? { t: rawT, p: rawP }) : { t: rawT, p: rawP };
+    const t = anchor.t, p = anchor.p;
+
+    const lineStyleTools: ToolId[] = ["line", "hline", "vline", "arrow", "trend", "ray"];
+    let lineStyle: NonNullable<Shape["lineStyle"]> | undefined;
+    if (lineStyleTools.includes(this.drawTool)) {
+      try {
+        const saved = localStorage.getItem("multi-chart:line-style");
+        if (saved && ["solid", "dashed", "dotted", "dashdot"].includes(saved)) {
+          lineStyle = saved as NonNullable<Shape["lineStyle"]>;
+        }
+      } catch { lineStyle = undefined; }
+    }
+    this.pendingLineStyle = lineStyle;
+
     switch (this.drawTool) {
-      case "dot": commit("dot", [{ t, p }]); return;
-      case "hline": commit("hline", [{ t, p }]); return;
-      case "vline": commit("vline", [{ t, p }]); return;
+      case "dot": this.commitDrawing("dot", [{ t, p }]); return;
+      case "hline": this.commitDrawing("hline", [{ t, p }], undefined, lineStyle); return;
+      case "vline": this.commitDrawing("vline", [{ t, p }], undefined, lineStyle); return;
       case "text": {
         const v = window.prompt("Label text:", "");
-        if (v && v.trim()) commit("text", [{ t, p }], v.trim());
+        if (v && v.trim()) this.commitDrawing("text", [{ t, p }], v.trim());
         return;
       }
       default: {
+        if (this.drawTool === "rect" && this.pending.length === 0
+          && (e.pointerType === "touch" || e.pointerType === "pen")) {
+          this.rectTouchDrag = { pointerId: e.pointerId, anchor: { t, p }, x: e.clientX, y: e.clientY };
+          try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
+        }
         this.pending.push({ t, p });
         const need = CLICK_COUNT[this.drawTool] ?? 1;
         if (this.pending.length < need) { this.requestFitAndDraw(); return; }
         const pts = this.pending.slice();
         this.pending = [];
-        commit(this.drawTool, pts);
+        this.commitDrawing(this.drawTool, pts, undefined, lineStyle);
       }
     }
   }
@@ -2505,16 +3478,24 @@ export class ChartPane {
   // public API used by the sidebar in main.ts
   setDrawTool(tool: ToolId): void {
     this.drawTool = tool;
-    this.pending = []; this.brushPts = null;
+    this.pending = []; this.rectTouchDrag = null; this.brushPts = null;
     this.canvas.style.cursor = tool === "cross" ? "default" : tool === "eraser" ? "pointer" : "crosshair";
     this.requestFitAndDraw();
   }
+
+  /** Toggle magnet mode: new drawing anchors snap to the nearest O/H/L/C. */
+  setMagnet(on: boolean): void {
+    this.magnetOn = on;
+    this.requestFitAndDraw();
+  }
+
+  isMagnetOn(): boolean { return this.magnetOn; }
 
   /** Toggle vertical (price-axis) panning on this pane. */
   setPricePanMode(on: boolean): void {
     this.pricePanMode = on;
     this.canvas.style.cursor = this.drawTool === "cross"
-      ? (on ? "grab" : (this.overPriceAxis(0) ? "ns-resize" : "default"))
+      ? "grab"
       : this.canvas.style.cursor;
     this.requestFitAndDraw();
   }
@@ -2550,16 +3531,19 @@ export class ChartPane {
       if (alert.symbol !== sym) continue;
       if (!lastAlert || alert.createdAt > lastAlert.createdAt) lastAlert = alert;
     }
-    const lastShape = this.shapes[this.shapes.length - 1];
-    const shapeTime = lastShape?.createdAt ?? 0;
+    let lastShapeIndex = -1;
+    for (let i = this.shapes.length - 1; i >= 0; i--) {
+      if (!this.shapes[i].locked) { lastShapeIndex = i; break; }
+    }
+    const shapeTime = this.shapes[lastShapeIndex]?.createdAt ?? 0;
     if (lastAlert && lastAlert.createdAt >= shapeTime) {
       removeAlert(lastAlert.id);
       this.requestFitAndDraw();
       return "alert";
     }
-    if (this.shapes.length > 0) {
+    if (lastShapeIndex >= 0) {
       this.rememberForRedo();
-      this.shapes.pop();
+      this.shapes.splice(lastShapeIndex, 1);
       saveShapes(this.symbol, this.timeframe, this.shapes);
       this.requestFitAndDraw();
       return "drawing";
@@ -2581,13 +3565,32 @@ export class ChartPane {
   }
 
   clearDrawings(): number {
-    const n = this.shapes.length;
+    const unlocked = this.shapes.filter((shape) => !shape.locked);
+    const n = unlocked.length;
     if (n > 0) this.rememberForRedo();
-    this.shapes = [];
+    this.shapes = this.shapes.filter((shape) => shape.locked === true);
     this.pending = []; this.brushPts = null;
     saveShapes(this.symbol, this.timeframe, this.shapes);
     this.requestFitAndDraw();
     return n;
+  }
+
+  areDrawingsLocked(): boolean {
+    return this.shapes.length > 0 && this.shapes.every((shape) => shape.locked === true);
+  }
+
+  setDrawingsLocked(locked: boolean): number {
+    let changed = 0;
+    for (const shape of this.shapes) {
+      if (shape.locked === locked) continue;
+      shape.locked = locked;
+      changed++;
+    }
+    if (changed > 0) {
+      saveShapes(this.symbol, this.timeframe, this.shapes);
+      this.requestFitAndDraw();
+    }
+    return changed;
   }
 
   cancelPendingAnchor(): void {
@@ -2690,10 +3693,20 @@ export class ChartPane {
     this.requestFitAndDraw();
   }
 
+  private syncTimezoneButton(): void {
+    this.timezoneBtn.textContent = offsetShort();
+    const zone = prefLabel();
+    const offset = offsetLong();
+    this.timezoneBtn.title = `Chart timezone: ${zone} (${offset}). Click to change.`;
+    this.timezoneBtn.setAttribute("aria-label", `Chart timezone ${zone}, ${offset}. Change timezone`);
+  }
+
   /** Cleanup without notifying the host — used when converting pane kinds. */
   dispose(): void {
+    this.removeFsBadge();
     window.removeEventListener(FAV_EVENT, this.onFavoritesChanged);
     window.removeEventListener(SHAPES_EVENT, this.onShapesChanged);
+    window.removeEventListener(TZ_EVENT, this.onTimezoneChanged);
     this.closeIndicatorPanel();
     this.closeIndicatorSettings();
     this.closeLiveFeed();
@@ -2783,16 +3796,14 @@ function fmtOsc(v: number): string {
 }
 
 function fmtTime(ms: number, tf: Timeframe): string {
-  const d = new Date(ms);
   const intraday = ["1m", "5m", "15m", "30m", "1h", "4h"].includes(tf);
   return intraday
-    ? d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false })
-    : d.toLocaleDateString([], { year: "2-digit", month: "short", day: "numeric" });
+    ? formatChartTime(ms)
+    : formatChartDate(ms, { year: "2-digit", month: "short", day: "numeric" });
 }
 
 function fmtClock(ms: number): string {
-  const d = new Date(ms);
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
+  return formatChartTime(ms, { hour: "2-digit", minute: "2-digit", second: "2-digit", hourCycle: "h23" });
 }
 
 /** Remaining candle-close countdown as mm:ss (or h:mm:ss). */

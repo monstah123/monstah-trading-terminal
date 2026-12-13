@@ -19,13 +19,13 @@ export const DEFAULT_SYMBOLS: string[] = [
   "BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT","ADAUSDT","DOGEUSDT","AVAXUSDT","DOTUSDT",
   // crypto pairs (Binance)
   "SOLBTC","BNBBTC","ETHBTC",
-  // stocks (Yahoo)
+  // stocks (Interactive Brokers)
   "AAPL","MSFT","NVDA","TSLA","AMZN","GOOG","META","IBM","ORCL","AMD",
-  // ETFs (Yahoo)
+  // ETFs (Interactive Brokers)
   "SPY","QQQ","DIA","IWM","ARKK","VOO","GLD","SLV",
   // indices (Yahoo)
   "^GSPC","^DJI","^IXIC","^RUT","^VIX",
-  // FX (Yahoo)
+  // FX (Interactive Brokers)
   "EURUSD=X","GBPUSD=X","USDJPY=X","AUDUSD=X","USDCAD=X","NZDUSD=X",
   // commodities (Yahoo)
   "GC=F","CL=F","SI=F","NG=F",
@@ -34,10 +34,10 @@ export const DEFAULT_SYMBOLS: string[] = [
 export const SYMBOL_GROUPS: { group: string; symbols: string[] }[] = [
   { group: "Crypto — Binance LIVE", symbols: ["BTCUSDT","ETHUSDT","SOLUSDT","BNBUSDT","XRPUSDT","ADAUSDT","DOGEUSDT","AVAXUSDT","DOTUSDT"] },
   { group: "Crypto pairs (Binance)", symbols: ["SOLBTC","BNBBTC","ETHBTC"] },
-  { group: "Stocks — Yahoo delayed", symbols: ["AAPL","MSFT","NVDA","TSLA","AMZN","GOOG","META","IBM","ORCL","AMD"] },
-  { group: "ETFs — Yahoo delayed", symbols: ["SPY","QQQ","DIA","IWM","ARKK","VOO","GLD","SLV"] },
+  { group: "Stocks — IB delayed", symbols: ["AAPL","MSFT","NVDA","TSLA","AMZN","GOOG","META","IBM","ORCL","AMD"] },
+  { group: "ETFs — IB delayed", symbols: ["SPY","QQQ","DIA","IWM","ARKK","VOO","GLD","SLV"] },
   { group: "Indices — Yahoo delayed", symbols: ["^GSPC","^DJI","^IXIC","^RUT","^VIX"] },
-  { group: "FX — Yahoo delayed", symbols: ["EURUSD=X","GBPUSD=X","USDJPY=X","AUDUSD=X","USDCAD=X","NZDUSD=X"] },
+  { group: "FX — IB live", symbols: ["EURUSD=X","GBPUSD=X","USDJPY=X","AUDUSD=X","USDCAD=X","NZDUSD=X"] },
   { group: "Commodities — Yahoo delayed", symbols: ["GC=F","CL=F","SI=F","NG=F"] },
 ];
 

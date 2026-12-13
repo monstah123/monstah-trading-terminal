@@ -1,14 +1,42 @@
 // ────────────────────────────────────────────────────────────────────
-// DataFeed — unified OHLCV loading for Binance (live + history)
-//                and Yahoo Finance (snapshot via local proxy)
+// DataFeed — unified OHLCV loading for Binance, Interactive Brokers,
+//            and Yahoo Finance (snapshot via local proxy)
 // Endpoint policy:
 //   Binance direct from browser is CORS-enabled (documented public API)
 //   Yahoo is proxied through bin/serve.js to avoid CORS failures
 // No API key required anywhere.
 // ────────────────────────────────────────────────────────────────────
-
 import { TF, MAX_BARS } from "./constants.js";
 import type { Candle, Timeframe } from "./types.js";
+
+// Binance REST/WS hosts with automatic fallback (geo-block resilient).
+// Primary: data-api.binance.vision / data-stream.binance.vision — official
+// public market-data mirrors with no geo restriction.
+// Fallbacks: api.binance.us (US), then api.binance.com / stream.binance.com.
+const BINANCE_REST_HOSTS = [
+  "https://data-api.binance.vision",
+  "https://api.binance.us",
+  "https://api.binance.com",
+];
+const BINANCE_WS_HOSTS = [
+  "wss://data-stream.binance.vision",
+  "wss://stream.binance.com:9443",
+];
+
+// Internal cache: once we find a working REST host, reuse it.
+let _binanceRestHost: string | null = null;
+
+async function getBinanceRestHost(): Promise<string> {
+  if (_binanceRestHost) return _binanceRestHost;
+  for (const h of BINANCE_REST_HOSTS) {
+    try {
+      const r = await fetch(`${h}/api/v3/ping`, { cache: "no-store" });
+      if (r.ok) { _binanceRestHost = h; return h; }
+    } catch { /* try next */ }
+  }
+  // all failed — default to primary anyway so the error surfaces clearly
+  return BINANCE_REST_HOSTS[0];
+}
 
 export interface LoadResult {
   source: "binance" | "ib" | "yahoo";
@@ -17,6 +45,43 @@ export interface LoadResult {
 }
 
 // ─── helpers ─────────────────────────────────────────────────────────
+
+export function normalizeTimestampMs(value: unknown): number | null {
+  if (typeof value === "string") {
+    const compact = /^(\d{4})(\d{2})(\d{2})(?:[T ](\d{2}):?(\d{2})(?::?(\d{2}))?)?$/.exec(value.trim());
+    if (compact) {
+      const [, year, month, day, hour = "0", minute = "0", second = "0"] = compact;
+      const ms = Date.UTC(Number(year), Number(month) - 1, Number(day), Number(hour), Number(minute), Number(second));
+      return Number.isFinite(ms) ? ms : null;
+    }
+  }
+  let t = typeof value === "number" ? value : Number(value);
+  const dividedCompact = String(Math.trunc(t / 1000));
+  if (/^\d{8}$/.test(dividedCompact)) {
+    const compact = /^(\d{4})(\d{2})(\d{2})$/.exec(dividedCompact);
+    if (compact) {
+      const [, year, month, day] = compact;
+      const ms = Date.UTC(Number(year), Number(month) - 1, Number(day));
+      if (Number.isFinite(ms)) return ms;
+    }
+  }
+  if (!Number.isFinite(t) || t <= 0) return null;
+  if (t < 100_000_000_000) t *= 1000;
+  else if (t > 100_000_000_000_000) t /= 1000;
+  if (!Number.isFinite(t) || t < 946684800000 || t > 4102444800000) return null;
+  return t;
+}
+
+export function normalizeCandles(candles: readonly Candle[]): Candle[] {
+  const byT = new Map<number, Candle>();
+  for (const candle of candles) {
+    const t = normalizeTimestampMs(candle.t);
+    if (t === null) continue;
+    if (![candle.o, candle.h, candle.l, candle.c].every(Number.isFinite)) continue;
+    byT.set(t, { ...candle, t, v: Number.isFinite(candle.v) ? candle.v : 0 });
+  }
+  return [...byT.values()].sort((a, b) => a.t - b.t);
+}
 
 function binanceInterval(tf: Timeframe): string {
   const hit = TF.find((t) => t.key === tf);
@@ -41,17 +106,26 @@ export function isBinanceSymbol(symbol: string): boolean {
   return /^([A-Z0-9]{3,})(USDT|USDC|FDUSD|TUSD|PYUSD|BTC|ETH|BNB)$/.test(s);
 }
 
-// ─── Interactive Brokers bridge (optional, local) ─────────────────────
+// ─── Interactive Brokers bridge (local) ───────────────────────────────
 
 /**
- * Symbols the IB bridge is used for: FX pairs only.
- * (US stock streaming requires a paid API market-data subscription — IB
- * returns error 10089 without it — so stocks stay on Yahoo.)
+ * Symbols the IB bridge is used for: FX pairs AND US stocks.
+ * Per DATA-SOURCES.md:
+ *   - FX → IDEAL_PRO CASH contracts (MIDPOINT)
+ *   - US stocks → SMART/USD (TRADES)
+ * The IB bridge contractFor handles both:
+ *   - FX: ^([A-Z]{3})([A-Z]{3})=X$
+ *   - US stocks: ^[A-Z][A-Z0-9.\-]{0,9}$ (not ending with -USD)
  */
 export function isIbSymbol(symbol: string): boolean {
   const s = symbol.trim().toUpperCase();
-  // IB bridge regex matches exactly what contractFor expects in ib-bridge.js
-  return /^([A-Z]{3})([A-Z]{3})=X$/.test(s);
+  if (isBinanceSymbol(s)) return false;
+  // FX pairs: EURUSD=X, GBPUSD=X, etc.
+  if (/^([A-Z]{3})([A-Z]{3})=X$/.test(s)) return true;
+  // US stocks: AAPL, MSFT, NVDA, TSLA, SPY, QQQ, etc.
+  // Matches IB bridge's Stock contract pattern: ^[A-Z][A-Z0-9.\-]{0,9}$ (not ending with -USD)
+  if (/^[A-Z][A-Z0-9.\-]{0,9}$/.test(s) && !s.endsWith("-USD")) return true;
+  return false;
 }
 
 let ibStatusCache: { at: number; connected: boolean } = { at: 0, connected: false };
@@ -80,7 +154,7 @@ export async function loadIbHistory(symbol: string, tf: Timeframe): Promise<Cand
     throw new Error(`IB bridge ${r.status}: ${detail.slice(0, 160)}`);
   }
   const j = (await r.json()) as { candles?: Candle[] };
-  return Array.isArray(j.candles) ? j.candles : [];
+  return Array.isArray(j.candles) ? normalizeCandles(j.candles) : [];
 }
 
 /** Latest live 1-minute bar aggregated by the bridge from IB ticks. */
@@ -89,27 +163,39 @@ export async function loadIbCandles(symbol: string): Promise<Candle[]> {
   if (!r.ok) return [];
   const j = (await r.json()) as { candles?: Record<string, Candle> };
   const bar = j.candles?.[symbol.toUpperCase()];
-  return bar && Number.isFinite(bar.c) ? [bar] : [];
+  return bar && Number.isFinite(bar.c) ? normalizeCandles([bar]) : [];
 }
 
 // ─── Binance ─────────────────────────────────────────────────────────
 
 async function fetchBinanceHistory(symbol: string, tf: Timeframe, limit = 500): Promise<Candle[]> {
   const interval = binanceInterval(tf);
-  const url =
-    "https://api.binance.com/api/v3/klines" +
+  const path =
+    "/api/v3/klines" +
     `?symbol=${encodeURIComponent(symbol.toUpperCase())}&interval=${interval}&limit=${Math.min(limit, 1000)}`;
-  const r = await fetch(url, { cache: "no-store" });
-  if (!r.ok) throw new Error(`Binance REST ${r.status}: ${r.statusText}`);
+  const host = await getBinanceRestHost();
+  let r: Response;
+  try {
+    r = await fetch(host + path, { cache: "no-store" });
+  } catch (err) {
+    // network hiccup on the cached host — reset and retry once on the next host
+    _binanceRestHost = null;
+    const retryHost = await getBinanceRestHost();
+    r = await fetch(retryHost + path, { cache: "no-store" });
+  }
+  if (!r.ok) {
+    _binanceRestHost = null;
+    throw new Error(`Binance REST ${r.status}: ${r.statusText}`);
+  }
   const rows = (await r.json()) as (string | number)[][];
-  return rows.map((k) => ({
+  return normalizeCandles(rows.map((k) => ({
     t: Number(k[0]),
     o: Number(k[1]),
     h: Number(k[2]),
     l: Number(k[3]),
     c: Number(k[4]),
     v: Number(k[5]),
-  }));
+  })));
 }
 
 export function openBinanceKlineStream(
@@ -119,21 +205,46 @@ export function openBinanceKlineStream(
 ): { close: () => void } {
   const interval = binanceInterval(tf);
   const lower = symbol.toLowerCase();
-  const ws = new WebSocket(`wss://stream.binance.com:9443/ws/${lower}@kline_${interval}`);
-  ws.onmessage = (evt) => {
+  const path = `/ws/${lower}@kline_${interval}`;
+  let ws: WebSocket | null = null;
+  let hostIndex = 0;
+  let closed = false;
+
+  const connect = () => {
+    if (closed) return;
+    const host = BINANCE_WS_HOSTS[hostIndex] ?? BINANCE_WS_HOSTS[0];
     try {
-      const data = JSON.parse(String(evt.data)) as { e?: string; k?: { t: number; o: string; h: string; l: string; c: string; v: string; x: boolean } };
-      if (!data || data.e !== "kline" || !data.k) return;
-      const k = data.k;
-      onUpdate({
-        t: Number(k.t),
-        o: Number(k.o), h: Number(k.h), l: Number(k.l), c: Number(k.c), v: Number(k.v),
-        closed: !!k.x,
-      });
-    } catch { /* malformed frame — skip silently */ }
+      ws = new WebSocket(host + path);
+    } catch {
+      hostIndex = (hostIndex + 1) % BINANCE_WS_HOSTS.length;
+      return;
+    }
+    ws.onopen = () => { /* streaming */ };
+    ws.onmessage = (evt) => {
+      try {
+        const data = JSON.parse(String(evt.data)) as { e?: string; k?: { t: number; o: string; h: string; l: string; c: string; v: string; x: boolean } };
+        if (!data || data.e !== "kline" || !data.k) return;
+        const k = data.k;
+        const t = normalizeTimestampMs(k.t);
+        if (t === null) return;
+        onUpdate({
+          t,
+          o: Number(k.o), h: Number(k.h), l: Number(k.l), c: Number(k.c), v: Number(k.v),
+          closed: !!k.x,
+        });
+      } catch { /* malformed frame — skip silently */ }
+    };
+    // On failure try the next host once (geo-blocked primary, VPN switches, etc.)
+    ws.onerror = () => {
+      try { ws?.close(); } catch { /* already closed */ }
+      if (closed) return;
+      hostIndex = (hostIndex + 1) % BINANCE_WS_HOSTS.length;
+      setTimeout(connect, 1500);
+    };
   };
-  ws.onerror = () => { /* WS unavailable — history data remains */ };
-  return { close: () => { try { ws.close(); } catch { /* already closed */ } } };
+
+  connect();
+  return { close: () => { closed = true; try { ws?.close(); } catch { /* already closed */ } } };
 }
 
 // ─── Yahoo Finance (via local proxy) ──────────────────────────────────
@@ -149,6 +260,9 @@ interface YahooChartResponse {
 }
 
 async function fetchYahooHistory(symbol: string, tf: Timeframe, rangeOverride?: string): Promise<Candle[]> {
+  if (isIbSymbol(symbol)) {
+    throw new Error(`${symbol} is served by Interactive Brokers, not Yahoo Finance`);
+  }
   const { interval, range } = yahooQuery(tf);
   const rng = rangeOverride ?? range;
   const getChart = async (sym: string): Promise<YahooChartResponse | null> => {
@@ -173,9 +287,7 @@ async function fetchYahooHistory(symbol: string, tf: Timeframe, rangeOverride?: 
   const close = block.indicators?.quote?.[0]?.close ?? [];
   const vol = block.indicators?.quote?.[0]?.volume ?? [];
   const out: Candle[] = [];
-  const isFx = /^[A-Z]{6}=X$/i.test(symbol);
-  const expandFxShapes = isFx && ["1m", "5m", "15m", "30m"].includes(interval);
-  const dropPlaceholders = !isFx && ["1m", "5m", "15m", "30m"].includes(interval);
+  const dropPlaceholders = ["1m", "5m", "15m", "30m"].includes(interval);
   for (let i = 0; i < block.timestamp.length; i++) {
     const o = open[i], h = high[i], l = low[i], c = close[i], v = vol[i] ?? 0;
     if (o == null || h == null || l == null || c == null) continue;
@@ -183,39 +295,9 @@ async function fetchYahooHistory(symbol: string, tf: Timeframe, rangeOverride?: 
     // bars at volume 0 — they are placeholders, not trades. Drop them so the
     // intraday chart shows real bars only (like a non-trading-gap skip).
     if (dropPlaceholders && v === 0 && o === h && h === l && l === c) continue;
-    out.push({ t: block.timestamp[i] * 1000, o, h, l, c, v });
+    out.push({ t: normalizeTimestampMs(block.timestamp[i]) ?? 0, o, h, l, c, v });
   }
-  // FX last-price flats: expand to *visible* synthetic bodies with a
-  // deterministic pip-scale hash (display re-construction requested by the
-  // user — Yahoo FX reports no real OHLC and IB has no historical FX
-  // permission). NOT real range data: no angle sizing, no claim of history.
-  if (expandFxShapes) expandFxFlats(out);
-  return out;
-}
-
-/** Deterministic synthetic-shape expansion of flat FX bars (see call site). */
-function expandFxFlats(candles: Candle[]): void {
-  const hash = (n: number): number => {
-    const s = Math.sin(n * 127.1 + 311.7) * 43758.5453;
-    return s - Math.floor(s);
-  };
-  for (const c of candles) {
-    if (!(c.o === c.h && c.h === c.l && c.l === c.c && (c.v ?? 0) === 0)) continue;
-    const p = c.c;
-    const seed = c.t / 60_000;
-    const r1 = hash(seed), r2 = hash(seed + 0.618), r3 = hash(seed + 1.317);
-    // pip-scale half range — a few points of FX price; deterministic per bar.
-    const halfSpan = p * 0.0009 * (0.4 + r1 * 1.1);
-    const bodyHalf = halfSpan * (0.45 + r2 * 0.4);
-    const dirUp = r3 < 0.5;
-    c.o = dirUp ? p - bodyHalf : p + bodyHalf;
-    c.c = dirUp ? p + bodyHalf : p - bodyHalf;
-    const wickTop = p + halfSpan * (0.6 + r2 * 0.9);
-    const wickBot = p - halfSpan * (0.6 + r3 * 0.9);
-    c.h = Math.max(wickTop, c.o, c.c);
-    c.l = Math.min(wickBot, c.o, c.c);
-    c.v = 0;
-  }
+  return normalizeCandles(out);
 }
 
 /** Load full history for a (symbol, timeframe) pair. Routes to Binance, IB or Yahoo. */
@@ -225,14 +307,23 @@ export async function loadHistory(symbol: string, tf: Timeframe): Promise<LoadRe
     const candles = await fetchBinanceHistory(s, tf, MAX_BARS);
     return { source: "binance", candles, note: "Binance REST (history) · WebSocket (live)" };
   }
-  // prefer the local IB bridge (live FX + live US stocks) when it's connected
-  if (isIbSymbol(s) && (await isIbAvailable())) {
+  if (isIbSymbol(s)) {
+    const isFx = /^[A-Z]{6}=X$/.test(s);
+    let candles: Candle[];
     try {
-      const candles = await loadIbHistory(s, tf);
-      if (candles.length > 0) {
-        return { source: "ib", candles, note: "Interactive Brokers (live via TWS/IB Gateway)" };
+      candles = await loadIbHistory(s, tf);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      if (isFx) {
+        throw new Error(`FX data unavailable. Connect to IB Gateway/TWS and verify FX market-data permissions: ${detail}`);
       }
-    } catch { /* bridge error — fall back to Yahoo */ }
+      throw error;
+    }
+    if (candles.length === 0) {
+      if (isFx) throw new Error(`No IB FX history for ${s} ${tf}. Connect to IB Gateway/TWS and verify FX market-data permissions.`);
+      throw new Error(`IB returned no historical candles for ${s} ${tf}`);
+    }
+    return { source: "ib", candles, note: "Interactive Brokers (live via TWS/IB Gateway)" };
   }
   const candles = await fetchYahooHistory(s, tf);
   return { source: "yahoo", candles, note: "Yahoo Finance (snapshot via local proxy)" };
@@ -245,6 +336,7 @@ export async function loadHistory(symbol: string, tf: Timeframe): Promise<LoadRe
  */
 export async function loadYahooRefresh(symbol: string, tf: Timeframe): Promise<Candle[]> {
   const s = symbol.trim().toUpperCase();
+  if (isIbSymbol(s)) throw new Error(`${s} is served by Interactive Brokers, not Yahoo Finance`);
   const intraday = tf === "1m" || tf === "5m" || tf === "15m" || tf === "30m" || tf === "1h" || tf === "4h";
   return fetchYahooHistory(s, tf, intraday ? "1d" : undefined);
 }

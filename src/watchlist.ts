@@ -3,14 +3,14 @@
 // Editable: add/remove symbols and drag rows to reorder; everything persists
 // in localStorage. Clicking a row loads that symbol into the focused chart
 // (or opens a new pane when nothing is focused).
-// Quotes: Binance batch ticker for crypto, Yahoo spark batch for everything
-// else, polled every 10s through the local /api/quotes proxy.
+// Quotes: Binance for crypto, IB for stocks/FX, Yahoo spark for indices and
+// commodities; stocks use IB's delayed feed, polled every 10s via local proxy.
 // ────────────────────────────────────────────────────────────────────────────
 
 import { SYMBOL_GROUPS } from "./constants.js";
 import { isBinanceSymbol, isIbSymbol } from "./feed.js";
 
-interface Quote { price: number; changePct?: number }
+interface Quote { price: number; changePct?: number; delayed?: boolean; stale?: boolean }
 interface Entry { symbol: string; group: string }
 interface Row { el: HTMLElement; price: HTMLElement; chg: HTMLElement }
 
@@ -40,6 +40,8 @@ function fmtQuote(p: number): string {
 export interface WatchlistApi {
   refreshOpenMarks: () => void;
   isOpen: () => boolean;
+  /** Re-fetch quotes for every symbol in the list right now. */
+  refreshQuotes: () => void;
 }
 
 export function initWatchlist(opts: {
@@ -60,7 +62,12 @@ export function initWatchlist(opts: {
       hadSavedList = true;
       entries = parsed
         .filter((e): e is Entry => !!e && typeof (e as Entry).symbol === "string" && typeof (e as Entry).group === "string")
-        .map((e) => ({ symbol: normalizeSymbol(e.symbol), group: e.group || "My symbols" }))
+        .map((e) => ({
+          symbol: normalizeSymbol(e.symbol),
+          group: e.group === "Stocks — IB live" ? "Stocks — IB delayed"
+            : e.group === "ETFs — IB live" ? "ETFs — IB delayed"
+              : e.group || "My symbols",
+        }))
         .filter((e) => SYMBOL_RE.test(e.symbol))
         .slice(0, MAX_ENTRIES);
     }
@@ -129,11 +136,15 @@ export function initWatchlist(opts: {
     const row = rows.get(sym);
     if (!row || !Number.isFinite(q.price)) return;
     row.price.textContent = fmtQuote(q.price);
+    row.price.title = q.stale
+      ? "market closed — last known price from IB"
+      : (q.delayed ? "IB delayed quote (~15 minutes)" : "");
     if (typeof q.changePct === "number") {
       const up = q.changePct >= 0;
       row.chg.textContent = `${up ? "+" : ""}${q.changePct.toFixed(2)}%`;
       row.chg.classList.toggle("up", up);
       row.chg.classList.toggle("down", !up);
+      row.chg.title = q.stale ? "market closed — change vs prior daily close" : "";
     }
   };
 
@@ -255,12 +266,8 @@ export function initWatchlist(opts: {
     const symbols = [...new Set(entries.map((e) => e.symbol))];
     if (symbols.length === 0) return;
     const binance = symbols.filter((s) => isBinanceSymbol(s));
-    // IBKR Pro bridge serves FX pairs and plain US stock tickers (it subscribes
-    // on demand and falls back to Yahoo spark server-side per symbol).
-    // Indices (^GSPC), futures (GC=F) and other exotic symbols stay on Yahoo spark.
-    const isBridgeEligible = (s: string): boolean =>
-      isIbSymbol(s) || /^[A-Z][A-Z0-9.\-]{0,9}$/.test(s);
-    const ib = symbols.filter((s) => !isBinanceSymbol(s) && isBridgeEligible(s));
+    // FX and US stock symbols use IB only; the server must not substitute Yahoo.
+    const ib = symbols.filter((s) => !isBinanceSymbol(s) && isIbSymbol(s));
     const ibSet = new Set(ib);
     const yahoo = symbols.filter((s) => !isBinanceSymbol(s) && !ibSet.has(s));
     const url = `/api/quotes?binance=${encodeURIComponent(binance.join(","))}&ib=${encodeURIComponent(ib.join(","))}&yahoo=${encodeURIComponent(yahoo.join(","))}`;
@@ -312,5 +319,6 @@ export function initWatchlist(opts: {
   return {
     refreshOpenMarks: markOpen,
     isOpen: () => open,
+    refreshQuotes: () => { void refreshQuotes(); },
   };
 }

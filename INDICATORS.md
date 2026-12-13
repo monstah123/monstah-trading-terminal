@@ -103,8 +103,8 @@ candles. Each row splits volume into **up** (green) and **down** (red) based on
 bar direction; the brightest rows are the **value area**, and the POC / VAH /
 VAL lines are labelled on the price axis. All of it is editable from the ⚙
 panel: row count, histogram width, range length, value area %, the four
-volume colors, histogram box, line colors, value labels, and left/right
-alignment.
+volume colors, histogram box, line colors, POC line thickness (1–5 px), value
+labels, and left/right alignment.
 
 ## Defaults
 

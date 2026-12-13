@@ -5,6 +5,7 @@ export interface Candle {
   l: number;
   c: number;
   v: number;  // volume (Binance) or shares (Yahoo)
+  delayed?: boolean;
 }
 
 export type Timeframe = "1m" | "5m" | "15m" | "30m" | "1h" | "4h" | "1D" | "1W" | "1M";

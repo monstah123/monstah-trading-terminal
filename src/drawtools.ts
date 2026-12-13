@@ -18,6 +18,8 @@ export type ToolId =
   | "vline"
   | "measure"
   | "rect"
+  | "ellipse"
+  | "circle"
   | "fib"
   | "fibext"     // 3-point fibonacci extension
   | "channel"    // 3-point parallel channel
@@ -27,7 +29,9 @@ export type ToolId =
   | "brush"      // freehand
   | "text"
   | "alert"      // not a shape: click creates a price alert
-  | "eraser";
+  | "eraser"
+  | "line"       // 2-point straight line (dotted or solid)
+  | "magnet"     // snap to grid/price
 
 export interface Anchor { t: number; p: number }
 
@@ -42,6 +46,36 @@ export interface Shape {
   width: number;
   /** creation time (ms) — lets undo pick the newest drawing vs price alert */
   createdAt?: number;
+  /** lock state — when true, drawing cannot be moved, resized, or deleted */
+  locked?: boolean;
+  /** volprofile only: number of price rows (higher = thinner bars). */
+  rows?: number;
+  profileUpColor?: string;
+  profileDownColor?: string;
+  pocColor?: string;
+  vahColor?: string;
+  valColor?: string;
+  /** extendLeft/right: stretch the line past its anchors */
+  extendLeft?: boolean;
+  extendRight?: boolean;
+  /** line style — solid, dotted, dashed, dashdot */
+  lineStyle?: "solid" | "dashed" | "dotted" | "dashdot";
+  /** fibonacci properties */
+  fibLevels?: number[];
+  fibColors?: string[];
+  fibWidths?: number[];
+  fibLabels?: boolean;
+  fibReverse?: boolean;
+  /** extend the level lines left of the drawing (TradingView "Extend left") */
+  fibExtendLeft?: boolean;
+  /** extend the level lines right of the drawing (TradingView "Extend right") */
+  fibExtendRight?: boolean;
+  /** custom right edge (time ms) set by dragging the fib's width grip */
+  fibRightT?: number;
+  /** per-level visibility (aligned with fibLevels); true = hidden */
+  fibHidden?: boolean[];
+  /** colored bands between consecutive levels (off by default) */
+  fibBackground?: boolean;
 }
 
 export type StrokeStyle = { color: string; width: number };
@@ -52,7 +86,7 @@ export const WIDTHS = [1, 2, 3, 4];
 
 /** How many chart clicks a tool needs (single-click tools default to 1). */
 export const CLICK_COUNT: Partial<Record<ToolId, number>> = {
-  arrow: 2, trend: 2, ray: 2, measure: 2, rect: 2, fib: 2,
+  line: 2, arrow: 2, trend: 2, ray: 2, measure: 2, rect: 2, ellipse: 2, circle: 2, fib: 2,
   channel: 3, pitchfork: 3, fibext: 3, position: 3,
   volprofile: 2,
 };
@@ -214,6 +248,10 @@ export function hitTest(p: { x: number; y: number }, shape: Shape, d: DrawCtx): 
     case "hline": return Math.abs(p.y - ay) <= TOL;
     case "vline": return Math.abs(p.x - ax) <= TOL;
     case "text": return Math.abs(p.x - ax) <= 80 && Math.abs(p.y - ay) <= 16;
+    case "line": {
+      if (pts.length < 2) return false;
+      return distToSeg(p.x, p.y, pts[0][0], pts[0][1], pts[1][0], pts[1][1]) <= TOL;
+    }
     case "brush": {
       for (let i = 1; i < pts.length; i++) {
         if (distToSeg(p.x, p.y, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) <= TOL) return true;
@@ -240,6 +278,26 @@ export function hitTest(p: { x: number; y: number }, shape: Shape, d: DrawCtx): 
       const levels = fibExtLevels(pts);
       return levels.some(([, y]) => Math.abs(p.y - y) <= TOL);
     }
+    case "fib": {
+      if (pts.length < 2) return false;
+      // levels only exist within the anchor span unless extended left/right
+      const x1 = shape.fibExtendLeft === true ? d.left : Math.min(ax, pts[1][0]);
+      const customRight = shape.fibRightT !== undefined && Number.isFinite(shape.fibRightT)
+        ? d.timeToX(shape.fibRightT)
+        : null;
+      const x2 = shape.fibExtendRight === true
+        ? d.right
+        : Math.min(d.right, customRight ?? Math.max(ax, pts[1][0]));
+      if (p.x < x1 - TOL || p.x > x2 + TOL) return false;
+      const { levels, hidden } = fibConfig(shape);
+      const ay = pts[0][1], by = pts[1][1];
+      const reverse = shape.fibReverse === true;
+      return levels.some((lv, i) => {
+        if (hidden[i]) return false;
+        const y = reverse ? by + (ay - by) * lv : ay + (by - ay) * lv;
+        return Math.abs(p.y - y) <= TOL;
+      });
+    }
     case "position": {
       if (pts.length < 3) return false;
       const [entry, stop, target] = pts;
@@ -256,6 +314,27 @@ export function hitTest(p: { x: number; y: number }, shape: Shape, d: DrawCtx): 
       const x1 = Math.min(pts[0][0], pts[1][0]), x2 = Math.max(pts[0][0], pts[1][0]);
       const y1 = Math.min(pts[0][1], pts[1][1]), y2 = Math.max(pts[0][1], pts[1][1]);
       return p.x >= x1 - TOL && p.x <= x2 + TOL && p.y >= y1 - TOL && p.y <= y2 + TOL;
+    }
+    case "ellipse": {
+      if (pts.length < 2) return false;
+      const rx = Math.abs(pts[1][0] - ax) / 2;
+      const ry = Math.abs(pts[1][1] - ay) / 2;
+      if (rx < 1 || ry < 1) return distToSeg(p.x, p.y, ax, ay, pts[1][0], pts[1][1]) <= TOL;
+      const cx = (ax + pts[1][0]) / 2;
+      const cy = (ay + pts[1][1]) / 2;
+      const nx = (p.x - cx) / rx;
+      const ny = (p.y - cy) / ry;
+      const normalizedRadius = Math.hypot(nx, ny);
+      if (normalizedRadius <= 1) return true;
+      const gx = (p.x - cx) / (rx * rx);
+      const gy = (p.y - cy) / (ry * ry);
+      const gradient = Math.hypot(gx, gy);
+      return gradient > 0 && (normalizedRadius * normalizedRadius - 1) / (2 * gradient) <= TOL;
+    }
+    case "circle": {
+      if (pts.length < 2) return false;
+      const radius = Math.hypot(pts[1][0] - ax, pts[1][1] - ay);
+      return Math.hypot(p.x - ax, p.y - ay) <= radius + TOL;
     }
     default: {
       if (pts.length < 2) return false;
@@ -300,7 +379,57 @@ const fmtPriceLabel = (v: number): string => {
   return v.toFixed(6);
 };
 
+/** TradingView's default fib retracement levels and level colors. */
+export const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.764, 1];
+export const FIB_COLORS = ["#787b86", "#f23645", "#ff9800", "#4caf50", "#2962ff", "#9c27b0", "#787b86"];
+
+/** Resolve a shape's fib levels/colors/widths with TradingView-style defaults. */
+export function fibConfig(shape: Shape): {
+  levels: number[];
+  colors: string[];
+  widths: number[];
+  hidden: boolean[];
+} {
+  const levels = shape.fibLevels && shape.fibLevels.length > 0 ? shape.fibLevels : FIB_LEVELS;
+  const colors = levels.map((_, i) => shape.fibColors?.[i] ?? FIB_COLORS[i % FIB_COLORS.length] ?? shape.color);
+  const widths = levels.map((_, i) => shape.fibWidths?.[i] ?? 1);
+  const hidden = levels.map((_, i) => shape.fibHidden?.[i] === true);
+  return { levels, colors, widths, hidden };
+}
+
+/** Ratio label the way TradingView prints it: 0, 0.236, 0.5, 1 … */
+export function fmtRatio(v: number): string {
+  if (!Number.isFinite(v)) return "—";
+  if (Math.abs(v) < 1e-9) return "0";
+  return parseFloat(v.toFixed(4)).toString();
+}
+
+/** Add alpha to a CSS color so theme panels/grids can tint consistently. */
+function alphaColor(css: string, alpha: number): string {
+  const short = css.match(/^#([0-9a-f])([0-9a-f])([0-9a-f])$/i);
+  if (short) {
+    const [r, g, b] = [short[1], short[2], short[3]].map((c) => parseInt(c + c, 16));
+    return `rgba(${r},${g},${b},${alpha})`;
+  }
+  const hex = css.match(/^#([0-9a-f]{6})$/i);
+  if (hex) {
+    return `rgba(${parseInt(hex[1].slice(0, 2), 16)},${parseInt(hex[1].slice(2, 4), 16)},${parseInt(hex[1].slice(4, 6), 16)},${alpha})`;
+  }
+  const m = css.match(/rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i);
+  return m ? `rgba(${m[1]},${m[2]},${m[3]},${alpha})` : css;
+}
+
 // ─── renderer ─────────────────────────────────────────────────────────
+function lineDash(style: Shape["lineStyle"], fallback: number[] = []): number[] {
+  switch (style) {
+    case "dashed": return [6, 4];
+    case "dotted": return [2, 2];
+    case "dashdot": return [8, 4, 2, 4];
+    case "solid": return [];
+    default: return fallback;
+  }
+}
+
 export function drawShape(shape: Shape, d: DrawCtx): void {
   const { ctx } = d;
   const pts = pixelPts(shape, d);
@@ -317,7 +446,7 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.beginPath(); ctx.arc(ax, ay, Math.max(3, shape.width + 1.5), 0, Math.PI * 2); ctx.fill();
       break;
     case "hline":
-      ctx.setLineDash([6, 4]);
+      ctx.setLineDash(lineDash(shape.lineStyle, [6, 4]));
       ctx.beginPath(); ctx.moveTo(d.left, ay); ctx.lineTo(d.right, ay); ctx.stroke();
       ctx.setLineDash([]);
       ctx.font = "10px sans-serif";
@@ -325,13 +454,15 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.fillText(shape.a.p.toFixed(2), d.right - 56, ay - 2);
       break;
     case "vline":
-      ctx.setLineDash([6, 4]);
+      ctx.setLineDash(lineDash(shape.lineStyle, [6, 4]));
       ctx.beginPath(); ctx.moveTo(ax, d.top); ctx.lineTo(ax, d.bottom); ctx.stroke();
       ctx.setLineDash([]);
       break;
     case "arrow": {
       if (pts.length < 2) break;
+      ctx.setLineDash(lineDash(shape.lineStyle));
       ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+      ctx.setLineDash([]);
       const ang = Math.atan2(by - ay, bx - ax);
       const head = 8 + shape.width;
       ctx.beginPath();
@@ -343,6 +474,7 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
     }
     case "trend": case "ray": {
       if (pts.length < 2) break;
+      ctx.setLineDash(lineDash(shape.lineStyle));
       ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
       if (shape.kind === "ray" && bx !== ax) {
         const slope = (by - ay) / (bx - ax);
@@ -351,6 +483,7 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
         ctx.lineTo(d.right + 200, by + slope * (d.right + 200 - bx));
         ctx.stroke();
       }
+      ctx.setLineDash([]);
       break;
     }
     case "measure": {
@@ -384,6 +517,29 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.fillRect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay));
       ctx.globalAlpha = 1;
       ctx.beginPath(); ctx.rect(Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay)); ctx.stroke();
+      break;
+    }
+    case "ellipse": {
+      if (pts.length < 2) break;
+      const cx = (ax + bx) / 2, cy = (ay + by) / 2;
+      const rx = Math.abs(bx - ax) / 2, ry = Math.abs(by - ay) / 2;
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+      ctx.globalAlpha = 0.13;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.stroke();
+      break;
+    }
+    case "circle": {
+      if (pts.length < 2) break;
+      const radius = Math.hypot(bx - ax, by - ay);
+      ctx.beginPath();
+      ctx.arc(ax, ay, radius, 0, Math.PI * 2);
+      ctx.globalAlpha = 0.13;
+      ctx.fill();
+      ctx.globalAlpha = 1;
+      ctx.stroke();
       break;
     }
     case "volprofile": {
@@ -426,14 +582,14 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       // Align bucket boundaries to tick grid (TradingView behavior)
       const bucketLo = Math.floor(candleLo / tickSize) * tickSize;
       const bucketHi = Math.ceil(candleHi / tickSize) * tickSize;
-      const bucketCount = Math.max(1, Math.round((bucketHi - bucketLo) / tickSize));
 
-      // Cap bucket count for performance (TradingView uses ~1000-2000 rows for fine detail)
-      const MAX_BUCKETS = 1500;
-      const effectiveBucketSize = bucketCount > MAX_BUCKETS
-        ? (bucketHi - bucketLo) / MAX_BUCKETS
-        : tickSize;
-      const effectiveBucketCount = bucketCount > MAX_BUCKETS ? MAX_BUCKETS : bucketCount;
+      // The configured row count is exact; it controls aggregation even when
+      // the instrument has fewer native tick buckets in this price range.
+      const requestedRows = shape.rows ?? 500;
+      const effectiveBucketCount = Number.isFinite(requestedRows)
+        ? Math.max(1, Math.min(2000, Math.round(requestedRows)))
+        : 500;
+      const effectiveBucketSize = (bucketHi - bucketLo) / effectiveBucketCount;
 
       const volUp = new Array<number>(effectiveBucketCount).fill(0);
       const volDown = new Array<number>(effectiveBucketCount).fill(0);
@@ -498,20 +654,32 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       const rawRowPx = Math.abs(d.priceToY(bucketLo) - d.priceToY(bucketLo + effectiveBucketSize));
       const rowPx = Math.min(5, Math.max(1, rawRowPx)); // cap at 5px for visible but thin rows
 
-      // histogram — TradingView style: single bar per row with up/down split,
-      // using theme volume colors (semi-transparent teal/red), gradient fade on right.
-      const volUpColor = palette().volUp;   // e.g. rgba(38,166,154,0.4)
-      const volDownColor = palette().volDown; // e.g. rgba(239,83,80,0.4)
+      // Keep up/down bars distinct, with independent persisted colors.
       const vaAlpha = 1.0;   // value area: fully opaque
       const tailAlpha = 0.35; // tails: dimmed
 
-      // Parse "rgb(r,g,b)" or "rgba(r,g,b,a)" → [r,g,b]
+      // Parse a configured CSS color into RGB for alpha-adjusted gradients.
       function rgbOf(css: string): [number, number, number] {
+        const hex = css.match(/^#([0-9a-f]{6})$/i);
+        if (hex) {
+          return [
+            parseInt(hex[1].slice(0, 2), 16),
+            parseInt(hex[1].slice(2, 4), 16),
+            parseInt(hex[1].slice(4, 6), 16),
+          ];
+        }
         const m = css.match(/rgba?\((\d+),\s*(\d+),\s*(\d+)/);
         return m ? [+m[1], +m[2], +m[3]] : [38, 166, 154];
       }
-      const [upR, upG, upB] = rgbOf(volUpColor);
-      const [dnR, dnG, dnB] = rgbOf(volDownColor);
+      const colorAt = (css: string, alpha: number): string => {
+        const [r, g, b] = rgbOf(css);
+        return `rgba(${r},${g},${b},${alpha})`;
+      };
+      const upColor = shape.profileUpColor ?? palette().volUp;
+      const downColor = shape.profileDownColor ?? palette().volDown;
+      const pocColor = shape.pocColor ?? "#ffd200";
+      const vahColor = shape.vahColor ?? "#ffd200";
+      const valColor = shape.valColor ?? "#ffd200";
 
       for (let i = 0; i < effectiveBucketCount; i++) {
         const rowVol = vols[i];
@@ -527,16 +695,16 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
 
         // Base bar (up volume color) — full row width with gradient fade
         const grad = ctx.createLinearGradient(profileLeft, 0, profileLeft + rowW, 0);
-        grad.addColorStop(0, `rgba(${upR},${upG},${upB},${a})`);
-        grad.addColorStop(1, `rgba(${upR},${upG},${upB},0)`);
+        grad.addColorStop(0, colorAt(upColor, a));
+        grad.addColorStop(1, colorAt(upColor, 0));
         ctx.fillStyle = grad;
         ctx.fillRect(profileLeft, y - h / 2, rowW, h);
 
         // Down volume overlay (right portion of bar)
         if (downW > 0.5) {
           const downGrad = ctx.createLinearGradient(profileLeft + upW, 0, profileLeft + rowW, 0);
-          downGrad.addColorStop(0, `rgba(${dnR},${dnG},${dnB},${a})`);
-          downGrad.addColorStop(1, `rgba(${dnR},${dnG},${dnB},0)`);
+          downGrad.addColorStop(0, colorAt(downColor, a));
+          downGrad.addColorStop(1, colorAt(downColor, 0));
           ctx.fillStyle = downGrad;
           ctx.fillRect(profileLeft + upW, y - h / 2, downW, h);
         }
@@ -556,17 +724,17 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.setLineDash([]);
 
       // POC + value-area levels across the range
-      ctx.strokeStyle = "#ffd200";
+      ctx.strokeStyle = pocColor;
       ctx.lineWidth = 1.5;
       ctx.setLineDash([5, 5]);
       const pocY = d.priceToY(pocPrice);
       ctx.beginPath(); ctx.moveTo(x1, pocY); ctx.lineTo(x2, pocY); ctx.stroke();
       ctx.setLineDash([]);
 
-      ctx.strokeStyle = "rgba(255, 210, 0, 0.55)";
       ctx.lineWidth = 1;
       ctx.setLineDash([3, 6]);
-      for (const price of [vah, val]) {
+      for (const [price, color] of [[vah, vahColor], [val, valColor]] as const) {
+        ctx.strokeStyle = color;
         const y = d.priceToY(price);
         ctx.beginPath(); ctx.moveTo(x1, y); ctx.lineTo(x2, y); ctx.stroke();
       }
@@ -576,29 +744,99 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.font = "bold 10px sans-serif";
       ctx.textAlign = "right";
       ctx.textBaseline = "bottom";
-      ctx.fillStyle = "#ffd200";
+      ctx.fillStyle = pocColor;
       ctx.fillText(`POC ${fmtPriceLabel(pocPrice)}`, x2 - 4, pocY - 3);
-      ctx.fillStyle = "rgba(255, 210, 0, 0.85)";
+      ctx.fillStyle = vahColor;
       ctx.textBaseline = "middle";
       ctx.fillText(`VAH ${fmtPriceLabel(vah)}`, x2 - 4, d.priceToY(vah) - 7);
+      ctx.fillStyle = valColor;
       ctx.fillText(`VAL ${fmtPriceLabel(val)}`, x2 - 4, d.priceToY(val) + 7);
 
       break;
     }
     case "fib": {
       if (pts.length < 2) break;
-      const levels = [0, 0.236, 0.382, 0.5, 0.618, 0.764, 1];
-      ctx.font = "9px sans-serif";
+      const P = palette();
+      const { levels, colors, widths, hidden } = fibConfig(shape);
+      const showLabels = shape.fibLabels !== false;
+      const reverse = shape.fibReverse === true;
+      const ax = pts[0][0], ay = pts[0][1];
+      const bx = pts[1][0], by = pts[1][1];
+      const pA = shape.a.p;
+      const pB = shape.b?.p ?? shape.a.p;
+      // 0% sits on anchor A (100% on anchor B); Reverse flips the measured swing.
+      const priceAt = (lv: number): number => reverse ? pB + (pA - pB) * lv : pA + (pB - pA) * lv;
+      const yAt = (lv: number): number => reverse ? by + (ay - by) * lv : ay + (by - ay) * lv;
+      // TradingView draws the levels between the two anchors by default, so
+      // dragging either anchor sideways adjusts the drawing's width. The width
+      // grip can also push/pull the right edge independently of the levels.
+      const anchorLeft = Math.min(ax, bx);
+      const anchorRight = Math.max(ax, bx);
+      const customRight = shape.fibRightT !== undefined && Number.isFinite(shape.fibRightT)
+        ? d.timeToX(shape.fibRightT)
+        : null;
+      const startX = shape.fibExtendLeft === true
+        ? d.left + 1
+        : Math.max(d.left + 1, anchorLeft);
+      const lineRight = shape.fibExtendRight === true
+        ? d.right - 1
+        : Math.min(d.right - 1, customRight ?? anchorRight);
+      if (lineRight <= startX) break;
+      const span = lineRight - startX;
+
+      // Optional background: soft tinted bands between consecutive visible levels.
+      if (shape.fibBackground === true) {
+        const bands = levels
+          .map((lv, i) => ({ y: yAt(lv), color: colors[i] ?? shape.color, hidden: hidden[i] }))
+          .filter((band) => !band.hidden)
+          .sort((m, n) => m.y - n.y);
+        for (let i = 0; i + 1 < bands.length; i++) {
+          const h = bands[i + 1].y - bands[i].y;
+          if (h > 0) {
+            ctx.fillStyle = alphaColor(bands[i].color, 0.09);
+            ctx.fillRect(startX, bands[i].y, span, h);
+          }
+        }
+      }
+
+      // the swing the tool measures: anchor A → anchor B (TV's "Trend line")
+      ctx.strokeStyle = alphaColor(P.axisText, 0.55);
       ctx.lineWidth = 1;
-      for (const lv of levels) {
-        const y = by - (by - ay) * lv;
-        ctx.globalAlpha = lv === 0 || lv === 1 ? 0.9 : 0.45;
-        ctx.setLineDash(lv === 0 || lv === 1 ? [] : [3, 3]);
-        ctx.beginPath(); ctx.moveTo(d.left, y); ctx.lineTo(d.right, y); ctx.stroke();
-        ctx.globalAlpha = 1; ctx.setLineDash([]);
-        ctx.textAlign = "right"; ctx.textBaseline = "middle";
-        const price = shape.a.p + ((shape.b?.p ?? shape.a.p) - shape.a.p) * lv;
-        ctx.fillText(`${lv.toFixed(3)} — ${price.toFixed(2)}`, d.right - 4, y - 6);
+      ctx.setLineDash([4, 4]);
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Levels line: one style for every level (TV default is solid).
+      ctx.font = "11px sans-serif";
+      ctx.textBaseline = "bottom";
+      ctx.lineJoin = "round";
+      const levelDash = lineDash(shape.lineStyle);
+      for (let i = 0; i < levels.length; i++) {
+        if (hidden[i]) continue;
+        const lv = levels[i];
+        const y = yAt(lv);
+        if (y < d.top - 1 || y > d.bottom + 1) continue;
+        const color = colors[i] ?? shape.color;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = widths[i] ?? 1;
+        ctx.setLineDash(levelDash);
+        ctx.beginPath(); ctx.moveTo(startX, y); ctx.lineTo(lineRight, y); ctx.stroke();
+        ctx.setLineDash([]);
+        if (showLabels) {
+          const text = `${fmtRatio(lv)} (${fmtPriceLabel(priceAt(lv))})`;
+          const tw = ctx.measureText(text).width;
+          let lx = startX - 7;
+          let align: CanvasTextAlign = "right";
+          // if the anchor sits against the left edge, print the label inside
+          if (lx - tw < d.left) { lx = startX + 7; align = "left"; }
+          ctx.textAlign = align;
+          // halo keeps the label readable over candles in every theme
+          ctx.lineWidth = 3;
+          ctx.strokeStyle = alphaColor(P.panel, 0.85);
+          ctx.strokeText(text, lx, y - 3);
+          ctx.fillStyle = color;
+          ctx.fillText(text, lx, y - 3);
+        }
       }
       break;
     }
@@ -666,51 +904,91 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       const x1 = Math.min(entry[0], target[0], stop[0]);
       // optional 4th anchor sets the box's right edge in time (stretchable like TradingView)
       const x2 = pts.length >= 4 ? pts[3][0] : d.right;
-      const box = (yA: number, yB: number, color: string, alpha: number) => {
-        ctx.globalAlpha = alpha;
-        ctx.fillStyle = color;
-        ctx.fillRect(x1, Math.min(yA, yB), x2 - x1, Math.abs(yB - yA));
-        ctx.globalAlpha = 1;
-        ctx.fillStyle = shape.color;
-      };
-      box(entry[1], target[1], "#26a69a", 0.14);
-      box(entry[1], stop[1], "#ef5350", 0.14);
-      // left-edge grab bar + boundary dots — hint that the box drags sideways
-      // and the SL / entry / TP levels stretch like TradingView
-      const yTop = Math.min(entry[1], stop[1], target[1]);
-      const yBot = Math.max(entry[1], stop[1], target[1]);
-      ctx.globalAlpha = 0.75;
-      ctx.strokeStyle = shape.color;
-      ctx.lineWidth = 1.5;
-      ctx.beginPath(); ctx.moveTo(x1, yTop); ctx.lineTo(x1, yBot); ctx.stroke();
-      // right-edge bar + mid dot — grab to stretch the position in time
-      ctx.beginPath(); ctx.moveTo(x2, yTop); ctx.lineTo(x2, yBot); ctx.stroke();
-      for (const y of [target[1], entry[1], stop[1]]) {
-        ctx.globalAlpha = 0.95;
-        ctx.fillStyle = "#ffffff";
-        ctx.beginPath(); ctx.arc(x1 + 3, y, 2.6, 0, Math.PI * 2); ctx.fill();
-      }
-      ctx.fillStyle = "#ffffff";
-      ctx.beginPath(); ctx.arc(x2 - 2, (yTop + yBot) / 2, 3, 0, Math.PI * 2); ctx.fill();
-      ctx.globalAlpha = 1;
-      // entry line
-      ctx.setLineDash([5, 3]);
-      ctx.strokeStyle = shape.color;
-      ctx.beginPath(); ctx.moveTo(x1, entry[1]); ctx.lineTo(x2, entry[1]); ctx.stroke();
-      ctx.setLineDash([]);
-      // reward / risk labels
       const entryP = shape.pts?.[0]?.p ?? shape.a.p;
       const stopP = shape.pts?.[1]?.p ?? entryP;
       const targetP = shape.pts?.[2]?.p ?? entryP;
+      const isBuy = targetP > entryP || (targetP === entryP && stopP < entryP);
       const risk = Math.abs(entryP - stopP);
       const reward = Math.abs(targetP - entryP);
-      const rr = risk > 0 ? reward / risk : 0;
-      ctx.font = "bold 10px sans-serif";
-      ctx.textAlign = "left"; ctx.textBaseline = "middle";
-      ctx.fillStyle = "#26a69a";
-      ctx.fillText(`TP ${targetP.toFixed(2)}  R:R ${rr.toFixed(2)}`, x1 + 6, Math.min(entry[1], target[1]) + 10);
-      ctx.fillStyle = "#ef5350";
-      ctx.fillText(`SL ${stopP.toFixed(2)}`, x1 + 6, Math.max(entry[1], stop[1]) - 10);
+      const rr = risk > 0 ? reward / risk : null;
+      const fxMatch = /^([A-Z]{3})([A-Z]{3})=X$/.exec(d.symbol.toUpperCase());
+      const pipSize = fxMatch ? (fxMatch[2] === "JPY" ? 0.01 : 0.0001) : null;
+      const deltaDecimals = pipSize
+        ? (pipSize === 0.01 ? 3 : 5)
+        : Math.abs(entryP) >= 1000 ? 2
+          : Math.abs(entryP) >= 10 ? 3
+            : Math.abs(entryP) >= 1 ? 4
+              : Math.abs(entryP) >= 0.01 ? 5 : 6;
+      const formatMove = (price: number): string => {
+        const distance = Math.abs(price - entryP);
+        const percent = Math.abs(entryP) > 0
+          ? `${(distance / Math.abs(entryP) * 100).toFixed(3)}%`
+          : "—";
+        const pips = pipSize ? ` ${(distance / pipSize).toFixed(1)} pips` : "";
+        return `${distance.toFixed(deltaDecimals)} (${percent})${pips}`;
+      };
+      const yTop = Math.min(entry[1], stop[1], target[1]);
+      const yBot = Math.max(entry[1], stop[1], target[1]);
+      const buyColor = "#26a69a";
+      const sellColor = "#ef5350";
+      ctx.save();
+      const fillZone = (fromY: number, toY: number, color: string): void => {
+        const top = Math.min(fromY, toY);
+        const height = Math.abs(toY - fromY);
+        if (height <= 0 || x2 <= x1) return;
+        ctx.fillStyle = color;
+        ctx.globalAlpha = 0.3;
+        ctx.fillRect(x1, top, x2 - x1, height);
+        ctx.globalAlpha = 1;
+      };
+      fillZone(entry[1], target[1], buyColor);
+      fillZone(entry[1], stop[1], sellColor);
+      ctx.strokeStyle = shape.color;
+      ctx.lineWidth = 1.5;
+      // Draw position box outline
+      ctx.beginPath();
+      ctx.moveTo(x1, yTop);
+      ctx.lineTo(x1, yBot);
+      ctx.lineTo(x2, yBot);
+      ctx.lineTo(x2, yTop);
+      ctx.lineTo(x1, yTop);
+      ctx.stroke();
+      const pillH = 22;
+      const pillRadius = pillH / 2;
+      const maxPillW = d.right - d.left - 4;
+      ctx.font = "bold 12px sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      const drawPill = (text: string, color: string, preferredLeft: number, centerY: number, fillAlpha = 0.18): void => {
+        const w = Math.min(ctx.measureText(text).width + 18, maxPillW);
+        if (w < 28) return;
+        const px = Math.max(d.left + 2, Math.min(preferredLeft, d.right - w - 2));
+        const py = centerY - pillH / 2;
+        ctx.beginPath();
+        ctx.moveTo(px + pillRadius, py);
+        ctx.arcTo(px + w, py, px + w, py + pillH, pillRadius);
+        ctx.arcTo(px + w, py + pillH, px, py + pillH, pillRadius);
+        ctx.arcTo(px, py + pillH, px, py, pillRadius);
+        ctx.arcTo(px, py, px + w, py, pillRadius);
+        ctx.closePath();
+        ctx.fillStyle = color;
+        ctx.globalAlpha = fillAlpha;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1;
+        ctx.stroke();
+        ctx.fillStyle = "#ffffff";
+        ctx.fillText(text, px + w / 2, centerY, w - 12);
+      };
+      const leftPillX = x1 + 6;
+      const entryLabel = `${isBuy ? "BUY" : "SELL"} ${fmtPriceLabel(entryP)} | R:R ${rr === null ? "—" : rr.toFixed(2)}`;
+      const entryLabelWidth = Math.min(ctx.measureText(entryLabel).width + 18, maxPillW);
+      const entryLabelLeft = (Math.min(x1, x2) + Math.max(x1, x2) - entryLabelWidth) / 2;
+      drawPill(entryLabel, isBuy ? buyColor : sellColor, entryLabelLeft, entry[1], 1);
+      drawPill(`Stop: ${formatMove(stopP)}`, sellColor, leftPillX, stop[1]);
+      drawPill(`Target: ${formatMove(targetP)}`, buyColor, leftPillX, target[1]);
+      ctx.restore();
       break;
     }
     case "text":
@@ -719,6 +997,18 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.textAlign = "left"; ctx.textBaseline = "middle";
       ctx.fillText(shape.text ?? "", ax + 4, ay);
       break;
+    case "line": {
+      if (pts.length < 2) break;
+      ctx.beginPath();
+      ctx.moveTo(pts[0][0], pts[0][1]);
+      ctx.lineTo(pts[1][0], pts[1][1]);
+      ctx.setLineDash(lineDash(shape.lineStyle));
+      ctx.strokeStyle = shape.color;
+      ctx.lineWidth = shape.width;
+      ctx.stroke();
+      ctx.setLineDash([]);
+      break;
+    }
   }
   ctx.restore();
 }

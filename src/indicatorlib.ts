@@ -68,6 +68,7 @@ export interface IndicatorOutput {
     boxColor: string;
     lineColor: string;
     pocColor: string;
+    pocWidth: number;
     valueColor: string;
     showVa: boolean;
     showPoc: boolean;
@@ -1307,10 +1308,11 @@ const OSCILLATORS: IndicatorDef[] = [
   {
     id: "volprofile", name: "Fixed Range Volume Profile", short: "Vol Profile", category: "Volume", kind: "overlay",
     params: [
-      numParam("rows", "Profile Rows", 24, 5, 120),
+      numParam("rows", "Profile Rows", 24, 5, 2000),
       numParam("barWidth", "Width (% of chart)", 35, 5, 90),
       numParam("bars", "Range Bars (0 = all)", 0, 0, 5000),
       numParam("vaPercent", "Value Area (%)", 70, 10, 100),
+      numParam("pocWidth", "POC Line Thickness", 1, 1, 5),
       colorParam("upColor", "Up Volume (outside VA)", "rgba(8,153,129,0.32)"),
       colorParam("downColor", "Down Volume (outside VA)", "rgba(242,54,69,0.32)"),
       colorParam("vaUpColor", "Up Volume (inside VA)", "rgba(8,153,129,0.80)"),
@@ -1330,7 +1332,7 @@ const OSCILLATORS: IndicatorDef[] = [
       const source = bars > 0 && bars < c.length ? c.slice(c.length - bars) : c;
       const hi = Math.max(...source.map((x) => x.h));
       const lo = Math.min(...source.map((x) => x.l));
-      const bins = Math.max(2, Math.round(pvNum(p, "rows", 24)));
+      const bins = Math.max(2, Math.min(2000, Math.round(pvNum(p, "rows", 24))));
       const step = (hi - lo) / bins || 1;
       // Up/down volume follows price direction inside each bar (close >= open).
       const upAt = new Array<number>(bins).fill(0);
@@ -1388,6 +1390,7 @@ const OSCILLATORS: IndicatorDef[] = [
           boxColor: pvStr(p, "boxColor", "rgba(125,138,158,0.045)"),
           lineColor: pvStr(p, "lineColor", "#787b86"),
           pocColor: pvStr(p, "pocColor", "#d1d4dc"),
+          pocWidth: Math.max(1, Math.min(5, pvNum(p, "pocWidth", 1))),
           valueColor: pvStr(p, "valueColor", "#b2b5be"),
           showVa: pvBool(p, "showVa", true),
           showPoc: pvBool(p, "showPoc", true),

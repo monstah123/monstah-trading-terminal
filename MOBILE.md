@@ -80,8 +80,9 @@ The phone gets a different arrangement; the desktop layout is untouched.
 - **The top bar is three rows**: symbol, then timeframes, then one action strip
   that scrolls sideways (fades at the right edge while there is more). Export /
   Import are desktop-only.
-- **The drawing rail starts collapsed** on a phone (tap `»` to open it) and is
-  hidden entirely in a full-screen pane.
+- **The drawing rail starts collapsed** on a phone (tap `»` to open it), includes
+  palette, custom drawing-color, and line-style controls, and is hidden entirely
+  in a full-screen pane.
 - The watchlist and alerts open as full-width sheets, and newly added panes are
   scrolled into view automatically.
 

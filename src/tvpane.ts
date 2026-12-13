@@ -17,6 +17,7 @@ import type { Timeframe } from "./types.js";
 import type { PaneCallbacks } from "./pane.js";
 import type { ToolId } from "./drawtools.js";
 import { themeId } from "./theme.js";
+import { TZ_EVENT, offsetLong, offsetShort, openTimezoneMenu, prefLabel, widgetZone } from "./timezone.js";
 
 // tv.js exposes `window.TradingView.widget` after the script loads.
 interface TradingViewWidgetCtor {
@@ -117,6 +118,7 @@ export class TVPane {
   private expandBtn!: HTMLButtonElement;
   private mountEl!: HTMLElement;
   private statusEl!: HTMLElement;
+  private timezoneBtn!: HTMLButtonElement;
   private fsBadge: HTMLElement | null = null;
   private fullscreen = false;
   private pricePan = false;
@@ -127,6 +129,10 @@ export class TVPane {
   private frameTimer: number | null = null;
   private resizeObs?: ResizeObserver;
   private resizeTimer: number | null = null;
+  private onTimezoneChanged = (): void => {
+    this.syncTimezoneButton();
+    void this.render();
+  };
 
   constructor(id: number, symbol: string, timeframe: Timeframe, cb: PaneCallbacks) {
     this.id = id;
@@ -134,6 +140,8 @@ export class TVPane {
     this.timeframe = timeframe;
     this.cb = cb;
     this.buildDom();
+    window.addEventListener(TZ_EVENT, this.onTimezoneChanged);
+    this.syncTimezoneButton();
   }
 
   private buildDom(): void {
@@ -193,6 +201,15 @@ export class TVPane {
 
     this.wrap.append(this.mountEl, this.statusEl);
 
+    this.timezoneBtn = document.createElement("button");
+    this.timezoneBtn.type = "button";
+    this.timezoneBtn.className = "timezone-btn";
+    this.timezoneBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      openTimezoneMenu(this.timezoneBtn);
+    });
+    this.wrap.append(this.timezoneBtn);
+
     this.resizeObs = new ResizeObserver(() => {
       if (this.resizeTimer !== null) window.clearTimeout(this.resizeTimer);
       this.resizeTimer = window.setTimeout(() => {
@@ -240,6 +257,7 @@ export class TVPane {
   /** Cleanup without notifying the host — used when converting pane kinds. */
   dispose(): void {
     this.renderSeq++;
+    window.removeEventListener(TZ_EVENT, this.onTimezoneChanged);
     this.clearFrameWatch();
     if (this.resizeTimer !== null) { window.clearTimeout(this.resizeTimer); this.resizeTimer = null; }
     try { this.resizeObs?.disconnect(); } catch { /* noop */ }
@@ -250,7 +268,7 @@ export class TVPane {
   // ─── widget ────────────────────────────────────────────────────────
   private async render(): Promise<void> {
     const seq = ++this.renderSeq;
-    const key = `${this.symbol}|${this.timeframe}|${tvTheme()}`;
+    const key = `${this.symbol}|${this.timeframe}|${tvTheme()}|${widgetZone()}`;
     if (key === this.renderedFor) return;
     this.renderedFor = key;
 
@@ -278,7 +296,7 @@ export class TVPane {
         autosize: true,
         symbol: toTvSymbol(this.symbol),
         interval: TF_TO_TV[this.timeframe],
-        timezone: "Etc/UTC",
+        timezone: widgetZone(),
         theme: tvTheme(),
         style: "1",
         locale: "en",
@@ -319,6 +337,14 @@ export class TVPane {
     if (this.frameTimer !== null) { window.clearInterval(this.frameTimer); this.frameTimer = null; }
   }
 
+  private syncTimezoneButton(): void {
+    this.timezoneBtn.textContent = offsetShort();
+    const zone = prefLabel();
+    const offset = offsetLong();
+    this.timezoneBtn.title = `Chart timezone: ${zone} (${offset}). Click to change.`;
+    this.timezoneBtn.setAttribute("aria-label", `Chart timezone ${zone}, ${offset}. Change timezone`);
+  }
+
   private showStatus(message: string, retry: boolean): void {
     this.statusEl.replaceChildren();
     if (!message) { this.statusEl.hidden = true; return; }
@@ -354,22 +380,29 @@ export class TVPane {
         this.fsBadge = document.createElement("div");
         this.fsBadge.className = "fs-badge";
         this.fsBadge.setAttribute("aria-hidden", "true");
-        document.body.append(this.fsBadge);
       }
+      const badgeHost = document.getElementById("fullscreenBadgeHost");
+      if (!badgeHost) throw new Error("Fullscreen badge host is missing from the top bar.");
+      badgeHost.hidden = false;
+      badgeHost.append(this.fsBadge);
       this.fsBadge.textContent = `${this.symbol}  ${this.timeframe}  ·  TradingView`;
-      this.fsBadge.style.display = "block";
     } else {
       this.removeFsBadge();
     }
   }
 
   private removeFsBadge(): void {
-    if (this.fsBadge) { this.fsBadge.remove(); this.fsBadge = null; }
+    if (!this.fsBadge) return;
+    this.fsBadge.remove();
+    this.fsBadge = null;
+    const badgeHost = document.getElementById("fullscreenBadgeHost");
+    if (badgeHost && !badgeHost.querySelector(".fs-badge")) badgeHost.hidden = true;
   }
 
   // ─── interface parity with ChartPane (inert where it has no meaning) ─
   setDrawTool(_tool: ToolId): void { /* widget owns its own toolbar */ }
   setStroke(_color: string, _width: number): void { /* noop */ }
+  setMagnet(_on: boolean): void { /* the TradingView widget owns its magnet */ }
   cancelPendingAnchor(): void { /* noop */ }
   undoDrawing(): "drawing" | "alert" | null { return null; }
   redoDrawing(): number { return 0; }

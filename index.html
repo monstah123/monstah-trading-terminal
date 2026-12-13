@@ -34,10 +34,23 @@
     </div>
     <div class="group spacer"></div>
     <div class="group aux-group">
-      <button id="addPaneBtn" class="btn btn-accent" title="n — add pane">+ Pane</button>
+      <button id="addPaneBtn" class="btn btn-accent engine-btn" title="n — add native chart" aria-label="Add native chart">
+        <svg class="engine-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 3v12M9 2v14M14 4v10"/>
+          <path d="M2.5 6h3v4h-3zM7.5 5h3v5h-3zM12.5 8h3v3h-3z"/>
+        </svg>
+        <span>Native</span>
+      </button>
       <button id="clearPanesBtn" class="btn" title="remove all charts">Clear</button>
       <button id="watchlistBtn" class="btn" title="show / hide the symbol watchlist" aria-expanded="false">Watchlist</button>
       <button id="alertsBtn" class="btn" title="show / hide price alerts">🔔 Alerts</button>
+      <button id="refreshBtn" class="btn refresh-btn" title="R — reload all charts and watchlist (Shift+click: reload the whole page)" aria-label="Refresh charts">
+        <svg class="refresh-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M15.3 9.6A6.3 6.3 0 1 1 13 4.1"/>
+          <path d="M15.4 2.6v4.2h-4.2"/>
+        </svg>
+        <span>Refresh</span>
+      </button>
       <button id="exportBtn" class="btn" title="Ctrl+S — export layout JSON">Export</button>
       <button id="importBtn" class="btn">Import</button>
       <input id="importFile" type="file" accept="application/json,.json" hidden>
@@ -49,10 +62,6 @@
   <div class="tool-title">Draw</div>
   <button id="railToggle" type="button" title="hide / show the drawing rail (more chart space)">«</button>
   <div id="toolButtons" role="toolbar" aria-label="drawing tools"></div>
-  <div class="tool-sep"></div>
-  <div id="lineColorRow" class="color-row" title="line color"></div>
-  <div id="lineWidthRow" class="width-row" title="line width"></div>
-  <div class="tool-sep"></div>
   <div id="cursorInfo" class="cursor-info">—</div>
 </aside>
 
@@ -61,7 +70,7 @@
 <footer class="statusbar">
   <span id="statusText">Ready. Select a symbol and timeframe.</span>
   <span class="sep">|</span>
-  <span>Binance klines for crypto live (WS) · Yahoo Finance REST for stocks · TV panes stream from TradingView</span>
+  <span>Binance live for crypto · IB Gateway for stocks and FX · Yahoo delayed for indices and commodities · TV panes stream from TradingView</span>
   <span class="sep">|</span>
   <span><kbd>n</kbd> add pane · <kbd>⌫</kbd> remove pane · <b>Ind</b> adds/removes indicators · <kbd>Esc</kbd> close fullscreen / menus · <kbd>F11</kbd> fullscreen</span>
   <button id="ffBtn" class="statusbar-btn ff-btn" type="button" title="Forex Factory economic calendar" aria-expanded="false">

@@ -86,6 +86,13 @@ button:hover { background: var(--btn-hover); }
 #addPaneBtn { margin-left: auto; }
 .btn { padding: 5px 12px; border-radius: 6px; border: 1px solid var(--border); background: var(--btn-bg); color: var(--text); font-size: 12px; cursor: pointer; }
 .btn:hover { background: var(--btn-hover); }
+.engine-btn { display: inline-flex; align-items: center; gap: 5px; }
+.engine-icon { width: 15px; height: 15px; flex: 0 0 auto; }
+.refresh-btn { display: inline-flex; align-items: center; gap: 5px; }
+.refresh-icon { width: 14px; height: 14px; flex: 0 0 auto; }
+.refresh-btn.spinning .refresh-icon { animation: mc-refresh-spin .7s linear infinite; }
+.refresh-btn.spinning { color: var(--accent, #4cc9f0); }
+@keyframes mc-refresh-spin { to { transform: rotate(360deg); } }
 .btn.matrix-on {
   color: #001b0a;
   background: #00ff66;
@@ -161,16 +168,89 @@ button:hover { background: var(--btn-hover); }
 }
 #sideBar .tool-btn:hover { background: rgba(255,255,255,0.06); color: var(--text); }
 #sideBar .tool-btn.active { background: rgba(41, 98, 255, 0.22); border-color: rgba(41, 98, 255, 0.55); color: #5b8cff; }
+#sideBar .tool-btn:disabled { opacity: .4; cursor: not-allowed; }
 #sideBar .tool-btn.danger { color: var(--red); }
 #sideBar .tool-btn.danger:hover { background: rgba(239, 83, 80, 0.18); border-color: var(--red); }
-#sideBar .color-row { display: flex; flex-direction: column; gap: 5px; }
-#sideBar .color-dot { width: 22px; height: 22px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; }
-#sideBar .color-dot.active { box-shadow: 0 0 0 2px var(--text); }
-#sideBar .width-row { display: flex; flex-direction: column; gap: 4px; }
-#sideBar .width-swatch { display: flex; align-items: center; justify-content: center; width: 44px; height: 18px; cursor: pointer; }
-#sideBar .width-swatch div { width: 40px; background: var(--text-dim); border-radius: 999px; }
-#sideBar .width-swatch.active div { background: var(--accent); }
 #sideBar .cursor-info { font-size: 8px; color: var(--muted); max-width: 52px; text-align: center; word-break: break-all; }
+#sideBar .tool-color-picker {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  padding: 6px 0;
+  border-top: 1px solid var(--border);
+}
+#sideBar .tool-color-heading {
+  color: var(--muted);
+  font-size: 9px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+#sideBar .tool-color-swatches {
+  display: grid;
+  grid-template-columns: repeat(2, 24px);
+  gap: 4px;
+}
+#sideBar .tool-color-swatch {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 50%;
+  cursor: pointer;
+}
+#sideBar .tool-color-swatch.active { box-shadow: 0 0 0 2px var(--text); }
+#sideBar .tool-color-swatch:focus-visible,
+#sideBar .tool-custom-color:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#sideBar .tool-custom-color {
+  width: 38px;
+  height: 28px;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: transparent;
+  cursor: pointer;
+}
+.line-style-popup {
+  position: fixed;
+  z-index: 1000;
+  width: 224px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, .45);
+  color: var(--text);
+  font-size: 12px;
+}
+.line-style-heading { margin: 2px 0 7px; color: var(--muted); font-size: 10px; font-weight: 700; text-transform: uppercase; }
+.line-style-options { display: grid; gap: 3px; margin-bottom: 12px; }
+.line-style-option {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-height: 30px;
+  padding: 4px 7px;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+}
+.line-style-option:hover { background: rgba(255,255,255,.06); }
+.line-style-option.active { border-color: rgba(41, 98, 255, .55); background: rgba(41, 98, 255, .18); }
+.line-style-sample { width: 56px; height: 0; border-top: 2px solid currentColor; }
+.line-style-sample.dashed { border-top-style: dashed; }
+.line-style-sample.dotted { border-top-style: dotted; }
+.line-style-sample.dashdot { border-top: 2px dashed currentColor; position: relative; }
+.line-style-sample.dashdot::after { position: absolute; top: -2px; left: 18px; width: 2px; height: 2px; background: var(--panel); content: ""; }
+.line-style-colors { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.line-color-swatch { width: 22px; height: 22px; border: 2px solid transparent; border-radius: 50%; cursor: pointer; }
+.line-color-swatch.active { box-shadow: 0 0 0 2px var(--text); }
+.line-custom-color-wrap { display: flex; align-items: center; justify-content: space-between; color: var(--muted); }
+.line-custom-color { width: 30px; height: 24px; padding: 1px; border: 1px solid var(--border); border-radius: 4px; background: transparent; cursor: pointer; }
 
 /* collapse control: rail shrinks to a thin strip and the chart reclaims the width */
 #sideBar #railToggle {
@@ -271,6 +351,108 @@ select {
   max-width: 96px;
 }
 canvas.panes-canvas { flex: 1; display: block; width: 100%; min-height: 0; touch-action: none; }
+button.timezone-btn {
+  position: absolute;
+  z-index: 3;
+  right: 2px;
+  bottom: 1px;
+  min-width: 62px;
+  padding: 2px 5px;
+  border: 0;
+  border-radius: 3px;
+  background: var(--pane-head);
+  color: var(--text-dim);
+  font: 10px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+button.timezone-btn:hover,
+button.timezone-btn:focus-visible {
+  color: var(--text);
+  background: var(--btn-hover);
+  outline: 1px solid var(--accent);
+}
+.pane.fullscreen button.timezone-btn { bottom: 27px; }
+
+.tz-menu {
+  position: fixed;
+  z-index: 12000;
+  width: 280px;
+  max-height: min(440px, calc(100vh - 16px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
+  font: 12px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif;
+}
+.tz-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 9px 10px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 700;
+}
+.tz-menu-close {
+  border: 0;
+  background: transparent;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 17px;
+  line-height: 1;
+}
+.tz-menu-search {
+  flex: none;
+  margin: 8px;
+  padding: 7px 8px;
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+}
+.tz-menu-list {
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 6px 6px;
+}
+.tz-group {
+  padding: 7px 6px 3px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+.tz-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 7px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--text);
+  cursor: pointer;
+  text-align: left;
+}
+.tz-item:hover,
+.tz-item.active {
+  background: var(--btn-hover);
+}
+.tz-item.active .tz-item-name { color: var(--accent); font-weight: 700; }
+.tz-item-off {
+  flex: none;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+.tz-empty { padding: 12px 7px; color: var(--muted); }
 
 /* fullscreen-only horizontal history slider (styled like the rail's scrollbar) */
 .pane-hscroll {
@@ -423,32 +605,32 @@ button.kind-btn.matrix-on {
 }
 .tv-status[hidden] { display: none; }
 
-/* Fullscreen badge — fixed overlay on body, shows symbol + timeframe clearly */
-.fs-badge {
-  position: fixed;
-  top: 64px;       /* below topbar (48px) + 16px */
-  left: 24px;
-  z-index: 6000;   /* above everything */
-  padding: 8px 16px;
-  background: rgba(16, 22, 28, 0.95);
-  border: 2px solid var(--accent);
-  border-radius: 8px;
-  font-weight: 800;
-  font-size: 15px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--accent);
-  box-shadow: 0 6px 24px rgba(0, 0, 0, 0.6);
-  pointer-events: none;
+/* Fullscreen badge sits beside Save in the top bar. */
+.save-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  white-space: nowrap;
 }
 
-/* TV fullscreen: shift badge right to clear the pane header buttons (Native / ⤡ / ×),
-   and shrink it a touch so it doesn't look like a banner */
-body:has(.pane-tv.fullscreen) .fs-badge {
-  left: 330px;
-  font-size: 12px;
-  padding: 5px 10px;
+.fullscreen-badge-host {
+  display: inline-flex;
+  align-items: center;
+}
+.fullscreen-badge-host[hidden] { display: none; }
+
+.fs-badge {
+  padding: 5px 9px;
+  background: rgba(16, 22, 28, 0.95);
+  border: 1px solid var(--accent);
+  border-radius: 999px;
+  font-weight: 800;
+  font-size: 11px;
   letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--accent);
+  white-space: nowrap;
+  pointer-events: none;
 }
 
 /* ── grouped symbol dropdown + layout dropdown ── */
@@ -796,8 +978,6 @@ body.wl-open main#viewport { padding-right: 238px; }
 /* -- rails stay usable (and non-overlapping) in single-pane fullscreen -- */
 #sideBar { z-index: 6000; }
 #watchlist { z-index: 6100; }
-body:not(.rail-collapsed) .pane.fullscreen { left: 78px; }
-body.rail-collapsed .pane.fullscreen { left: 34px; }
 body.wl-open .pane.fullscreen { right: 232px; }
 
 /* -- watchlist editing (add / remove / reorder) -- */
@@ -832,16 +1012,10 @@ body.wl-open .pane.fullscreen { right: 232px; }
 #watchlist .wl-add input:focus { outline: 1px solid var(--accent); }
 #watchlist .wl-add button { padding: 4px 9px; }
 
-/* -- fullscreen: rail floats over the chart instead of reserving space -- */
-body:not(.rail-collapsed) .pane.fullscreen,
-body.rail-collapsed .pane.fullscreen { left: 0; }
-
-/* -- but a fullscreen TradingView pane keeps clear of the floating rail:
-      the widget draws its own drawing toolbar on its left edge, so covering
-      that strip would hide TradingView's tools behind ours -- */
+/* Keep fullscreen chart headers and drawing surfaces clear of the left rail. */
 @media (min-width: 641px) {
-  body:not(.rail-collapsed) .pane-tv.fullscreen { left: 78px; }
-  body.rail-collapsed .pane-tv.fullscreen { left: 34px; }
+  body:not(.rail-collapsed) .pane.fullscreen { left: 78px; }
+  body.rail-collapsed .pane.fullscreen { left: 34px; }
 }
 
 body:has(.pane.fullscreen) #sideBar {
@@ -1137,8 +1311,6 @@ header { z-index: 5500; }
   body:has(.pane.fullscreen) #sideBar { display: none; }
   .pane.fullscreen { left: 0; }
 
-  /* the inline `display:block` set by the pane needs !important here */
-  .fs-badge { display: none !important; }
 }
 
 
@@ -1301,6 +1473,68 @@ body.matrix-mode #watchlist .wl-add input:focus { outline: 1px solid #00ff66; }
 }
 .ind-settings-foot button:hover { color: var(--text); border-color: var(--accent); }
 .ind-settings-done { background: var(--accent) !important; color: #fff !important; border-color: var(--accent) !important; }
+.drawing-delete {
+  color: var(--red) !important;
+  border-color: rgba(239, 83, 80, 0.45) !important;
+}
+.drawing-delete:hover {
+  color: #fff !important;
+  background: var(--red) !important;
+  border-color: var(--red) !important;
+}
+
+/* ── fib retracement level editor ──────────────────────────────────── */
+.fib-levels-head {
+  padding: 6px 8px 3px;
+  font-size: 9px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--muted-2);
+}
+.fib-level-row { padding: 3px 8px; gap: 8px; }
+.fib-level-check {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  cursor: pointer;
+  font-size: 10px;
+  font-family: var(--mono, monospace);
+  color: var(--text);
+}
+.fib-level-check input { margin: 0; accent-color: var(--accent); cursor: pointer; }
+.fib-level-row .ind-param-color { flex: 0 0 22px; width: 22px; height: 20px; }
+.fib-level-remove {
+  flex: 0 0 18px;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fib-level-remove:hover { color: var(--red); background: rgba(239, 83, 80, 0.12); }
+.fib-level-remove:disabled { opacity: 0.3; cursor: default; }
+.fib-level-add-row { border-top: 1px solid var(--border); }
+.fib-level-add {
+  flex: 0 0 22px;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--text);
+  font-size: 13px;
+  line-height: 1;
+  cursor: pointer;
+}
+.fib-level-add:hover { border-color: var(--accent); color: var(--accent); }
 
 /* ── indicator picker panel (fixed, viewport-anchored) ─────────────── */
 .ind-panel {

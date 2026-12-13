@@ -5,13 +5,16 @@
 import { ChartPane } from "./pane.js";
 import { TVPane } from "./tvpane.js";
 import { DEFAULT_SYMBOLS, SYMBOL_GROUPS, TF, STORAGE_KEY_LAYOUT } from "./constants.js";
-import { PALETTE, WIDTHS, CLICK_COUNT } from "./drawtools.js";
+import { PALETTE, CLICK_COUNT, SHAPES_EVENT } from "./drawtools.js";
 import type { ToolId } from "./drawtools.js";
 import { initWatchlist } from "./watchlist.js";
 import { initAlertsPanel } from "./alerts.js";
 import { initForexFactory } from "./forexfactory.js";
 import { initTheme, setTheme, themeId, THEMES } from "./theme.js";
 import type { PaneKind, Timeframe } from "./types.js";
+import { initTimezone } from "./timezone.js";
+
+initTimezone();
 
 /** Both pane engines expose the same small surface used by the workspace. */
 type WorkspacePane = ChartPane | TVPane;
@@ -31,7 +34,11 @@ const state = {
   layoutKey: "2×2",
   lastTimeframe: "1m" as Timeframe,
   status: "" as string,
+  magnetOn: false,
 };
+
+const MAGNET_KEY = "multi-chart:magnet";
+try { state.magnetOn = localStorage.getItem(MAGNET_KEY) === "1"; } catch { /* storage unavailable */ }
 
 const viewport = document.getElementById("viewport")!;
 const symbolInput = document.getElementById("symbolInput") as HTMLInputElement;
@@ -59,6 +66,7 @@ if (typeof ResizeObserver !== "undefined") {
 }
 const addPaneBtn = document.getElementById("addPaneBtn") as HTMLElement;
 const exportBtn = document.getElementById("exportBtn") as HTMLButtonElement;
+const refreshBtn = document.getElementById("refreshBtn") as HTMLButtonElement | null;
 const importBtn = document.getElementById("importBtn") as HTMLButtonElement;
 const importFile = document.getElementById("importFile") as HTMLInputElement;
 // Global Matrix toggle lives with the other appearance controls (next to the
@@ -80,11 +88,9 @@ function toggleWatchlist(): void {
 const panToggleBtn = document.createElement("button");
 panToggleBtn.id = "panToggleBtn";
 panToggleBtn.className = "btn";
-panToggleBtn.title = "vertical price panning — left-drag up/down on the chart body; hold Shift to scroll horizontally instead";
+panToggleBtn.title = "Pan mode: drag vertically only; Shift-drag pans time. Off: drag pans both axes.";
 panToggleBtn.textContent = "↕ Pan";
-// vertical panning is on by default: left-click + drag up/down on any chart
-panToggleBtn.classList.toggle("active", true);
-for (const p of state.panes) p.setPricePanMode(true);
+panToggleBtn.setAttribute("aria-pressed", "false");
 
 function setStatus(msg: string): void {
   state.status = msg;
@@ -259,13 +265,20 @@ function currentLayoutGlyph(): HTMLElement {
   fsBtn.textContent = "⛶";
   fsBtn.addEventListener("click", () => toggleWorkspaceFullscreen());
   layoutRow.append(fsBtn);
-  // vertical price pan toggle
+  // chart pan-mode toggle
   panToggleBtn.addEventListener("click", () => {
-    const on = state.panes.length > 0 ? !state.panes[0].isPricePanMode() : true;
+    const current = state.panes.length > 0
+      ? state.panes[0].isPricePanMode()
+      : panToggleBtn.classList.contains("active");
+    const on = !current;
     for (const p of state.panes) p.setPricePanMode(on);
     panToggleBtn.classList.toggle("active", on);
+    panToggleBtn.setAttribute("aria-pressed", String(on));
     panToggleBtn.textContent = on ? "↕ Pan ✓" : "↕ Pan";
-    setStatus(on ? "Price-axis vertical panning enabled — left-drag up/down on any chart" : "Price-axis vertical panning disabled");
+    setStatus(on
+      ? "Vertical-only panning enabled — Shift-drag pans time only"
+      : "Two-axis panning enabled — Shift-drag pans time only");
+    saveSession();
   });
   layoutRow.append(panToggleBtn);
 }
@@ -407,6 +420,7 @@ function chooseSymbol(symbol: string): void {
 function handlePaneRemoved(removedId: number): void {
   state.panes = state.panes.filter((p) => p.id !== removedId);
   if (focusedPane && focusedPane.id === removedId) focusedPane = null;
+  syncDrawingLockButton();
   if (state.panes.length === 0) setStatus("All panes removed. Press N or + Pane / + TV.");
   applyLayout(state.layoutKey); // unhide any previously hidden panes
   saveSession();
@@ -443,9 +457,11 @@ function convertPane(id: number, kind: PaneKind): void {
   old.dispose();
   state.panes[index] = next;
   if (focusedPane === old) focusedPane = next;
+  syncDrawingLockButton();
 
   next.setDrawTool(activeTool);
   next.setStroke(currentColor(), currentWidth);
+  next.setMagnet(state.magnetOn);
   next.setPricePanMode(old.isPricePanMode());
   void next.load();
   applyLayout(state.layoutKey);
@@ -483,8 +499,10 @@ function addPane(
   state.panes.push(pane);
   pane.setDrawTool(activeTool);
   pane.setStroke(currentColor(), currentWidth);
+  pane.setMagnet(state.magnetOn);
+  syncDrawingLockButton();
   // Apply current pan mode to new pane
-  const panMode = state.panes[0]?.isPricePanMode() ?? false;
+  const panMode = state.panes[0]?.isPricePanMode() ?? panToggleBtn.classList.contains("active");
   pane.setPricePanMode(panMode);
   void pane.load();
 
@@ -632,8 +650,36 @@ savedToggle.addEventListener("click", (e) => {
 savedWrap.append(savedToggle, savedPanel);
 document.addEventListener("click", (e) => { if (!savedWrap.contains(e.target as Node)) closeSaved(); });
 
+const fullscreenBadgeHost = document.createElement("div");
+fullscreenBadgeHost.id = "fullscreenBadgeHost";
+fullscreenBadgeHost.className = "fullscreen-badge-host";
+fullscreenBadgeHost.hidden = true;
+
+const saveControls = document.createElement("div");
+saveControls.className = "save-controls";
+saveControls.append(saveBtn, fullscreenBadgeHost, savedWrap);
+
 // insert the save/load controls just before the Export button
-exportBtn.before(saveBtn, savedWrap);
+exportBtn.before(saveControls);
+
+// ─── refresh ──────────────────────────────────────────────────────────
+// Reloads history + restarts live feeds in every pane (keeping zoom/pan),
+// and re-polls the watchlist. Shift+click does a full page reload instead,
+// which is the escape hatch when a script update needs to be picked up.
+function refreshEverything(ev?: MouseEvent): void {
+  if (ev?.shiftKey) { location.reload(); return; }
+  const panes = state.panes.slice();
+  if (panes.length === 0) { location.reload(); return; }
+  refreshBtn?.classList.add("spinning");
+  setStatus(`Refreshing ${panes.length} chart${panes.length === 1 ? "" : "s"} + watchlist…`);
+  for (const p of panes) {
+    if (p.kind === "native") void p.reloadKeepingView();
+    else p.load();
+  }
+  watchlist.refreshQuotes();
+  window.setTimeout(() => refreshBtn?.classList.remove("spinning"), 1200);
+}
+refreshBtn?.addEventListener("click", (e) => refreshEverything(e));
 
 // ─── export / import layout ───────────────────────────────────────────
 exportBtn.addEventListener("click", exportLayout);
@@ -681,11 +727,16 @@ function exportLayout(): void {
   setStatus("Exported layout JSON.");
 }
 
+const PAN_MODE_VERSION = 2;
+
 function saveSession(): void {
   try {
     const payload = {
       layoutKey: state.layoutKey,
-      panMode: state.panes.length > 0 ? state.panes[0].isPricePanMode() : true,
+      panModeVersion: PAN_MODE_VERSION,
+      panMode: state.panes.length > 0
+        ? state.panes[0].isPricePanMode()
+        : panToggleBtn.classList.contains("active"),
       panes: state.panes.map((p) => ({ symbol: p.symbol, timeframe: p.timeframe, kind: p.kind })),
     };
     localStorage.setItem(STORAGE_KEY_LAYOUT, JSON.stringify(payload));
@@ -696,14 +747,21 @@ function restoreSession(): boolean {
   try {
     const raw = localStorage.getItem(STORAGE_KEY_LAYOUT);
     if (!raw) return false;
-    const parsed = JSON.parse(raw) as { layoutKey?: string; panMode?: boolean; panes?: { symbol: string; timeframe: Timeframe; kind?: string }[] };
+    const parsed = JSON.parse(raw) as {
+      layoutKey?: string;
+      panModeVersion?: number;
+      panMode?: boolean;
+      panes?: { symbol: string; timeframe: Timeframe; kind?: string }[];
+    };
     if (parsed.layoutKey && LAYOUTS[parsed.layoutKey]) applyLayout(parsed.layoutKey);
     if (Array.isArray(parsed.panes) && parsed.panes.length !== 0) {
       for (const cfg of parsed.panes) addPane(cfg.symbol, cfg.timeframe, cfg.kind === "tv" ? "tv" : "native");
-      const panMode = parsed.panMode ?? true;
+      const panMode = parsed.panModeVersion === PAN_MODE_VERSION && parsed.panMode === true;
       for (const p of state.panes) p.setPricePanMode(panMode);
       panToggleBtn.classList.toggle("active", panMode);
+      panToggleBtn.setAttribute("aria-pressed", String(panMode));
       panToggleBtn.textContent = panMode ? "↕ Pan ✓" : "↕ Pan";
+      saveSession();
       setStatus(`Restored ${parsed.panes.length} pane(s) from local session.`);
       return true;
     }
@@ -717,9 +775,10 @@ addPaneBtn.addEventListener("click", () => addPane());
 // An explicitly TV-backed pane, without converting an existing one.
 const addTvPaneBtn = document.createElement("button");
 addTvPaneBtn.id = "addTvPaneBtn";
-addTvPaneBtn.className = "btn";
+addTvPaneBtn.className = "btn engine-btn";
 addTvPaneBtn.title = "add a pane powered by the official TradingView widget";
-addTvPaneBtn.textContent = "+ TV";
+addTvPaneBtn.setAttribute("aria-label", "Add TradingView chart");
+addTvPaneBtn.innerHTML = `<svg class="engine-icon" viewBox="0 0 18 18" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="14" height="10.5" rx="1.5"/><path d="m4.5 9 2.5-2.5 2 2 4-4M7 16h4m-2-3v3"/></svg><span>TV</span>`;
 addTvPaneBtn.addEventListener("click", () => addPane(undefined, undefined, "tv"));
 addPaneBtn.after(addTvPaneBtn);
 
@@ -757,6 +816,10 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
     if (last) { e.preventDefault(); last.remove(); }
     return;
   }
+  if ((e.key === "r" || e.key === "R") && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    if (inField) return;
+    e.preventDefault(); refreshEverything(); return;
+  }
   if (e.key === "Escape") {
     // close fullscreen pane(s), cancel in-progress drawings, close dropdowns
     let collapsed = false;
@@ -787,6 +850,8 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
 // 1.75px rounded strokes, center-dot anchors, clean geometric glyphs.
 const TOOL_DEFS: { id: ToolId; svg: string; title: string }[] = [
   { id: "cross", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><line x1="12" y1="2.5" x2="12" y2="7.5"/><line x1="12" y1="16.5" x2="12" y2="21.5"/><line x1="2.5" y1="12" x2="7.5" y2="12"/><line x1="16.5" y1="12" x2="21.5" y2="12"/></svg>`, title: "cursor & pan (default)" },
+  { id: "line", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="8" y1="12" x2="16" y2="12"/><line x1="12" y1="8" x2="12" y2="16"/></svg>`, title: "straight line (2 points)" },
+  { id: "magnet", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.5v8a6 6 0 0 0 12 0v-8"/><path d="M6 3.5h3.5v8a2.5 2.5 0 0 0 5 0v-8H18"/><line x1="6" y1="7.5" x2="9.5" y2="7.5"/><line x1="14.5" y1="7.5" x2="18" y2="7.5"/></svg>`, title: "magnet — snap drawing points to O/H/L/C" },
   { id: "dot", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3" fill="currentColor" stroke="none"/></svg>`, title: "dot marker" },
   { id: "arrow", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="5" y1="19" x2="19" y2="5"/><polyline points="11 5 19 5 19 13"/></svg>`, title: "arrow" },
   { id: "trend", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="20" x2="20" y2="4"/><circle cx="4" cy="20" r="1.5" fill="currentColor" stroke="none"/><circle cx="20" cy="4" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "trend line" },
@@ -795,6 +860,8 @@ const TOOL_DEFS: { id: ToolId; svg: string; title: string }[] = [
   { id: "vline", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="3" x2="12" y2="21"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "vertical line" },
   { id: "measure", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="4" y2="17"/><line x1="20" y1="7" x2="20" y2="17"/><line x1="4" y1="12" x2="20" y2="12"/><polyline points="7 9 4 12 7 15"/><polyline points="17 9 20 12 17 15"/></svg>`, title: "measure move (%Δ)" },
   { id: "rect", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="1.5"/></svg>`, title: "rectangle" },
+  { id: "ellipse", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><ellipse cx="12" cy="12" rx="8" ry="5.5"/><circle cx="4" cy="12" r="1.2" fill="currentColor" stroke="none"/><circle cx="20" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>`, title: "ellipse (2 clicks: opposite corners)" },
+  { id: "circle", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="20" cy="12" r="1.2" fill="currentColor" stroke="none"/></svg>`, title: "circle (2 clicks: center, then edge)" },
   { id: "fib", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="5" x2="21" y2="5"/><line x1="3" y1="10" x2="21" y2="10"/><line x1="3" y1="14.5" x2="21" y2="14.5"/><line x1="3" y1="19" x2="21" y2="19"/></svg>`, title: "fib retracement" },
   { id: "fibext", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="5" x2="21" y2="5"/><line x1="3" y1="9.5" x2="21" y2="9.5"/><line x1="3" y1="14" x2="21" y2="14"/><line x1="3" y1="19" x2="21" y2="19"/><line x1="14" y1="19" x2="21" y2="12"/></svg>`, title: "fibonacci extension (3 clicks)" },
   { id: "channel", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="17" x2="14" y2="4"/><line x1="10" y1="20" x2="21" y2="7"/></svg>`, title: "parallel channel (3 clicks)" },
@@ -807,12 +874,32 @@ const TOOL_DEFS: { id: ToolId; svg: string; title: string }[] = [
   { id: "eraser", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>`, title: "eraser (click a drawing or price alert)" },
 ];
 const toolButtonsEl = document.getElementById("toolButtons") as HTMLElement;
-const lineColorRow = document.getElementById("lineColorRow") as HTMLElement;
-const lineWidthRow = document.getElementById("lineWidthRow") as HTMLElement;
 const cursorInfo = document.getElementById("cursorInfo") as HTMLElement;
 const toolBtns = new Map<ToolId, HTMLButtonElement>();
 let activeTool: ToolId = "cross";
 let focusedPane: WorkspacePane | null = null;
+const LINE_STYLE_KEY = "multi-chart:line-style";
+const LINE_COLOR_KEY = "multi-chart:line-color";
+const LINE_STYLES = ["solid", "dashed", "dotted", "dashdot"] as const;
+type LineStyle = typeof LINE_STYLES[number];
+function readLineStyle(): LineStyle {
+  try {
+    const saved = localStorage.getItem(LINE_STYLE_KEY);
+    if (saved && LINE_STYLES.includes(saved as LineStyle)) return saved as LineStyle;
+  } catch { /* storage unavailable — use the default */ }
+  return "solid";
+}
+function readLineColor(): string {
+  try {
+    const saved = localStorage.getItem(LINE_COLOR_KEY);
+    if (saved && /^#[0-9a-f]{6}$/i.test(saved)) return saved;
+  } catch { /* storage unavailable — use the default */ }
+  return PALETTE[0];
+}
+let selectedLineStyle = readLineStyle();
+let selectedLineColor = readLineColor();
+const currentWidth = 2;
+function currentColor(): string { return selectedLineColor; }
 
 function applyTool(tool: ToolId): void {
   activeTool = tool;
@@ -824,6 +911,8 @@ function applyTool(tool: ToolId): void {
   else if (tool === "eraser") setStatus("Eraser — click any drawing or price-alert line to delete it.");
   else if (tool === "alert") setStatus("🔔 Alert — click a price level; you'll get a sound + browser notification when price crosses it.");
   else if (tool === "brush") setStatus("Brush — press and drag on the chart to draw freehand.");
+  else if (tool === "ellipse") setStatus("Ellipse — click two opposite corners. Right-click or Esc cancels.");
+  else if (tool === "circle") setStatus("Circle — click the center, then a point on the edge. Right-click or Esc cancels.");
   else if (clicks >= 2) setStatus(`${tool} — click the chart ${clicks} times. Right-click or Esc cancels.`);
   else if (tool === "text") setStatus("Text — click the chart, then type the label.");
   else setStatus(`${tool} — click once on the chart.`);
@@ -834,9 +923,35 @@ for (const def of TOOL_DEFS) {
   b.className = "tool-btn";
   b.title = def.title;
   b.innerHTML = def.svg;
-  b.addEventListener("click", () => applyTool(def.id));
+  if (def.id === "line") {
+    b.setAttribute("aria-haspopup", "dialog");
+    b.setAttribute("aria-expanded", "false");
+    b.addEventListener("click", () => {
+      applyTool(def.id);
+      toggleLineStylePopup(b);
+    });
+  } else if (def.id === "magnet") {
+    b.setAttribute("aria-pressed", String(state.magnetOn));
+    b.classList.toggle("active", state.magnetOn);
+    b.addEventListener("click", () => setMagnet(!state.magnetOn));
+  } else {
+    b.addEventListener("click", () => applyTool(def.id));
+  }
   toolButtonsEl.append(b);
   toolBtns.set(def.id, b);
+}
+
+/** Magnet is a toggle, not a drawing tool: it snaps new anchors to O/H/L/C. */
+function setMagnet(on: boolean): void {
+  state.magnetOn = on;
+  try { localStorage.setItem(MAGNET_KEY, on ? "1" : "0"); } catch { /* storage unavailable */ }
+  const btn = toolBtns.get("magnet");
+  btn?.classList.toggle("active", on);
+  btn?.setAttribute("aria-pressed", String(on));
+  for (const p of state.panes) p.setMagnet(on);
+  setStatus(on
+    ? "Magnet ON — drawing points snap to the nearest O/H/L/C of the candle"
+    : "Magnet OFF — drawing points land where you click");
 }
 
 const undoBtn = document.createElement("button");
@@ -865,6 +980,46 @@ redoBtn.addEventListener("click", () => {
 });
 toolButtonsEl.append(redoBtn);
 
+const lockAllBtn = document.createElement("button");
+lockAllBtn.className = "tool-btn";
+lockAllBtn.type = "button";
+lockAllBtn.title = "lock all drawings on the active chart";
+lockAllBtn.setAttribute("aria-label", "Lock all drawings on the active chart");
+lockAllBtn.setAttribute("aria-pressed", "false");
+lockAllBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/><circle cx="12" cy="15" r="1"/><path d="M12 16v2"/></svg>`;
+function syncDrawingLockButton(): void {
+  const pane = focusedPane ?? state.panes[0];
+  const nativePane = pane?.kind === "native" ? pane : null;
+  const locked = nativePane?.areDrawingsLocked() ?? false;
+  lockAllBtn.disabled = nativePane === null;
+  lockAllBtn.classList.toggle("active", locked);
+  lockAllBtn.setAttribute("aria-pressed", String(locked));
+  lockAllBtn.setAttribute(
+    "aria-label",
+    locked ? "Unlock all drawings on the active chart" : "Lock all drawings on the active chart",
+  );
+  lockAllBtn.title = locked
+    ? "unlock all drawings on the active chart"
+    : "lock all drawings on the active chart";
+}
+lockAllBtn.addEventListener("click", () => {
+  const pane = focusedPane ?? state.panes[0];
+  if (!pane || pane.kind !== "native") {
+    setStatus("Drawing lock is available on native charts.");
+    return;
+  }
+  const locked = !pane.areDrawingsLocked();
+  const changed = pane.setDrawingsLocked(locked);
+  syncDrawingLockButton();
+  if (changed === 0) {
+    setStatus(`No drawings to ${locked ? "lock" : "unlock"} on ${pane.symbol}.`);
+    return;
+  }
+  setStatus(`${locked ? "Locked" : "Unlocked"} all drawings on ${pane.symbol}.`);
+});
+toolButtonsEl.append(lockAllBtn);
+window.addEventListener(SHAPES_EVENT, syncDrawingLockButton);
+
 const clearBtn = document.createElement("button");
 clearBtn.className = "tool-btn danger";
 clearBtn.title = "delete every drawing on the active chart";
@@ -872,48 +1027,174 @@ clearBtn.innerHTML = `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor"
 clearBtn.addEventListener("click", () => {
   const p = focusedPane ?? state.panes[0];
   const n = p?.clearDrawings() ?? 0;
-  setStatus(n ? `Cleared ${n} drawing(s) on ${p?.symbol}.` : "No drawings on this chart.");
+  setStatus(n
+    ? `Cleared ${n} unlocked drawing(s) on ${p?.symbol}.`
+    : p?.kind === "native" && p.areDrawingsLocked()
+      ? "All drawings on this chart are locked."
+      : "No unlocked drawings on this chart.");
 });
 toolButtonsEl.append(clearBtn);
+syncDrawingLockButton();
 
-// color + width pickers
-const colorDotEls: { el: HTMLElement; color: string }[] = [];
-function applyStroke(color: string, width: number): void {
-  for (const p of state.panes) p.setStroke(color, width);
-  for (const c of colorDotEls) c.el.classList.toggle("active", c.color === color);
-}
+const toolColorPicker = document.createElement("section");
+toolColorPicker.className = "tool-color-picker";
+toolColorPicker.setAttribute("role", "group");
+toolColorPicker.setAttribute("aria-label", "Drawing color");
+const toolColorHeading = document.createElement("div");
+toolColorHeading.className = "tool-color-heading";
+toolColorHeading.textContent = "Color";
+const toolColorSwatches = document.createElement("div");
+toolColorSwatches.className = "tool-color-swatches";
+const toolCustomColor = document.createElement("input");
+toolCustomColor.type = "color";
+toolCustomColor.className = "tool-custom-color";
+toolCustomColor.setAttribute("aria-label", "Custom drawing color");
+toolColorPicker.append(toolColorHeading, toolColorSwatches, toolCustomColor);
+toolButtonsEl.after(toolColorPicker);
 for (const color of PALETTE) {
-  const dot = document.createElement("div");
-  dot.className = "color-dot";
-  dot.style.background = color;
-  dot.title = color;
-  dot.addEventListener("click", () => applyStroke(color, currentWidth));
-  lineColorRow.append(dot);
-  colorDotEls.push({ el: dot, color });
+  const swatch = document.createElement("button");
+  swatch.type = "button";
+  swatch.className = "tool-color-swatch";
+  swatch.style.backgroundColor = color;
+  swatch.dataset.color = color;
+  swatch.title = color;
+  swatch.setAttribute("aria-label", `Drawing color ${color}`);
+  swatch.addEventListener("click", () => applyDrawingColor(color));
+  toolColorSwatches.append(swatch);
 }
-let currentWidth = 2;
-const widthEls: { el: HTMLElement; w: number }[] = [];
-function applyWidth(w: number): void {
-  currentWidth = w;
-  for (const p of state.panes) p.setStroke(currentColor(), w);
-  for (const s of widthEls) s.el.classList.toggle("active", s.w === w);
+toolCustomColor.addEventListener("input", () => applyDrawingColor(toolCustomColor.value));
+
+// The line tool's left-click popover keeps style and color choices out of the rail.
+const lineButton = toolBtns.get("line")!;
+let lineStylePopup: HTMLDivElement | null = null;
+function applyLineStyle(style: LineStyle): void {
+  selectedLineStyle = style;
+  try { localStorage.setItem(LINE_STYLE_KEY, style); } catch { /* storage unavailable */ }
+  for (const option of lineStylePopup?.querySelectorAll<HTMLButtonElement>(".line-style-option") ?? []) {
+    const selected = option.querySelector(".line-style-sample")?.classList.contains(style) ?? false;
+    option.classList.toggle("active", selected);
+    option.setAttribute("aria-pressed", String(selected));
+  }
 }
-function currentColor(): string {
-  return colorDotEls.find((c) => c.el.classList.contains("active"))?.color ?? PALETTE[0];
+function applyDrawingColor(color: string): void {
+  selectedLineColor = color;
+  try { localStorage.setItem(LINE_COLOR_KEY, color); } catch { /* storage unavailable */ }
+  for (const p of state.panes) p.setStroke(color, 2);
+  for (const swatch of toolColorSwatches.querySelectorAll<HTMLButtonElement>(".tool-color-swatch")) {
+    const selected = swatch.dataset.color === color;
+    swatch.classList.toggle("active", selected);
+    swatch.setAttribute("aria-pressed", String(selected));
+  }
+  toolCustomColor.value = color;
+  if (lineStylePopup) {
+    for (const swatch of lineStylePopup.querySelectorAll<HTMLButtonElement>(".line-color-swatch")) {
+      swatch.classList.toggle("active", swatch.dataset.color === color);
+      swatch.setAttribute("aria-pressed", String(swatch.dataset.color === color));
+    }
+    const customColor = lineStylePopup.querySelector<HTMLInputElement>(".line-custom-color");
+    if (customColor) customColor.value = color;
+  }
 }
-for (const w of WIDTHS) {
-  const sw = document.createElement("div");
-  sw.className = "width-swatch";
-  sw.title = `${w}px`;
-  const bar = document.createElement("div");
-  bar.style.height = `${w}px`;
-  sw.append(bar);
-  sw.addEventListener("click", () => applyWidth(w));
-  lineWidthRow.append(sw);
-  widthEls.push({ el: sw, w });
+function closeLineStylePopup(): void {
+  lineStylePopup?.remove();
+  lineStylePopup = null;
+  lineButton.setAttribute("aria-expanded", "false");
+  document.removeEventListener("pointerdown", onLinePopupPointerDown, true);
+  document.removeEventListener("keydown", onLinePopupKeyDown, true);
 }
-applyStroke(PALETTE[0], 2);
-applyWidth(2);
+function toggleLineStylePopup(anchor: HTMLButtonElement): void {
+  if (lineStylePopup) {
+    closeLineStylePopup();
+    return;
+  }
+  const popup = document.createElement("div");
+  popup.className = "line-style-popup";
+  popup.setAttribute("role", "dialog");
+  popup.setAttribute("aria-label", "Line style and color");
+
+  const styleHeading = document.createElement("div");
+  styleHeading.className = "line-style-heading";
+  styleHeading.textContent = "Line style";
+  const styles = document.createElement("div");
+  styles.className = "line-style-options";
+  for (const style of LINE_STYLES) {
+    const option = document.createElement("button");
+    option.type = "button";
+    option.className = "line-style-option";
+    option.setAttribute("aria-pressed", String(style === selectedLineStyle));
+    const sample = document.createElement("span");
+    sample.className = `line-style-sample ${style}`;
+    const label = document.createElement("span");
+    label.textContent = style === "dashdot" ? "Dash-dot" : style[0].toUpperCase() + style.slice(1);
+    option.append(sample, label);
+    option.addEventListener("click", () => {
+      applyLineStyle(style);
+    });
+    option.classList.toggle("active", style === selectedLineStyle);
+    styles.append(option);
+  }
+
+  const colorHeading = document.createElement("div");
+  colorHeading.className = "line-style-heading";
+  colorHeading.textContent = "Line color";
+  const colors = document.createElement("div");
+  colors.className = "line-style-colors";
+  for (const color of PALETTE) {
+    const swatch = document.createElement("button");
+    swatch.type = "button";
+    swatch.className = "line-color-swatch";
+    swatch.style.backgroundColor = color;
+    swatch.dataset.color = color;
+    swatch.title = color;
+    swatch.setAttribute("aria-label", `Line color ${color}`);
+    swatch.setAttribute("aria-pressed", String(color === selectedLineColor));
+    swatch.classList.toggle("active", color === selectedLineColor);
+    swatch.addEventListener("click", () => applyDrawingColor(color));
+    colors.append(swatch);
+  }
+  const customLabel = document.createElement("label");
+  customLabel.className = "line-custom-color-wrap";
+  customLabel.textContent = "Custom";
+  const customColor = document.createElement("input");
+  customColor.type = "color";
+  customColor.className = "line-custom-color";
+  customColor.value = selectedLineColor;
+  customColor.setAttribute("aria-label", "Custom line color");
+  customColor.addEventListener("input", () => applyDrawingColor(customColor.value));
+  customLabel.append(customColor);
+
+  popup.append(styleHeading, styles, colorHeading, colors, customLabel);
+  document.body.append(popup);
+  lineStylePopup = popup;
+  lineButton.setAttribute("aria-expanded", "true");
+  const rect = anchor.getBoundingClientRect();
+  const left = Math.min(rect.right + 8, window.innerWidth - popup.offsetWidth - 8);
+  const top = Math.max(8, Math.min(rect.top, window.innerHeight - popup.offsetHeight - 8));
+  popup.style.left = `${Math.max(8, left)}px`;
+  popup.style.top = `${top}px`;
+  window.setTimeout(() => {
+    document.addEventListener("pointerdown", onLinePopupPointerDown, true);
+    document.addEventListener("keydown", onLinePopupKeyDown, true);
+  }, 0);
+}
+function onLinePopupPointerDown(event: PointerEvent): void {
+  const target = event.target as Node;
+  if (lineStylePopup?.contains(target) || lineButton.contains(target)) return;
+  closeLineStylePopup();
+  document.removeEventListener("pointerdown", onLinePopupPointerDown, true);
+  document.removeEventListener("keydown", onLinePopupKeyDown, true);
+}
+function onLinePopupKeyDown(event: KeyboardEvent): void {
+  if (event.key !== "Escape") return;
+  closeLineStylePopup();
+  document.removeEventListener("pointerdown", onLinePopupPointerDown, true);
+  document.removeEventListener("keydown", onLinePopupKeyDown, true);
+}
+applyDrawingColor(selectedLineColor);
+applyLineStyle(selectedLineStyle);
+setMagnet(state.magnetOn);
+window.addEventListener("resize", closeLineStylePopup);
+window.addEventListener("scroll", closeLineStylePopup, true);
 applyTool("cross");
 
 // drawing rail collapse — persisted, so the chart can use the full width
@@ -950,6 +1231,7 @@ viewport.addEventListener("pointerdown", (e) => {
   if (!paneEl) return;
   const id = Number(paneEl.dataset.paneId);
   focusedPane = state.panes.find((p) => p.id === id) ?? null;
+  syncDrawingLockButton();
 }, true);
 
 // ─── phone action strip: fade the edge while there is more to scroll ──
@@ -981,6 +1263,7 @@ const watchlist = initWatchlist({
         setStatus(`${sym} is already shown in the fullscreen chart`);
       }
       focusedPane = fullscreenPane;
+      syncDrawingLockButton();
       watchlist.refreshOpenMarks();
       return;
     }
@@ -988,6 +1271,7 @@ const watchlist = initWatchlist({
     const existing = state.panes.find((p) => p.symbol === sym);
     if (existing && !wantsNew) {
       focusedPane = existing;
+      syncDrawingLockButton();
       setStatus(`${sym} is already open in pane ${existing.id}`);
       watchlist.refreshOpenMarks();
       return;
@@ -1004,6 +1288,7 @@ const watchlist = initWatchlist({
         : state.panes[state.panes.length - 1] ?? null;
     if (target) {
       target.setSymbol(sym);
+      syncDrawingLockButton();
       if (target.wrap.style.display === "none") {
         // the focused pane was an overflow pane hidden by the layout — reveal it
         expandedHidden = true;
@@ -1074,7 +1359,7 @@ if (!restored) {
   addPane("AAPL", "1m"); // intraday slot defaults to tech — hidden if 1D chart chosen instead
   }
 booting = false;
-// Initialize pan toggle button state after session restore — always on
-for (const p of state.panes) p.setPricePanMode(true);
-panToggleBtn.classList.toggle("active", true);
-panToggleBtn.textContent = "↕ Pan ✓";
+const pricePanMode = state.panes[0]?.isPricePanMode() ?? panToggleBtn.classList.contains("active");
+panToggleBtn.classList.toggle("active", pricePanMode);
+panToggleBtn.setAttribute("aria-pressed", String(pricePanMode));
+panToggleBtn.textContent = pricePanMode ? "↕ Pan ✓" : "↕ Pan";

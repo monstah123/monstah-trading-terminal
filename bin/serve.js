@@ -48,6 +48,47 @@ const MIME = {
   ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
+function isBinanceSymbol(symbol) {
+  const s = String(symbol || "").trim().toUpperCase();
+  return /^([A-Z0-9]{3,})(USDT|USDC|FDUSD|TUSD|PYUSD|BTC|ETH|BNB)$/.test(s);
+}
+
+// Binance REST hosts with automatic fallback. api.binance.com answers HTTP 451
+// from restricted locations (US VPN, US IPs), so start with the official
+// public market-data mirrors, which serve the same schema without geo-blocking.
+const BINANCE_HOSTS = [
+  "https://data-api.binance.vision",
+  "https://api.binance.us",
+  "https://api.binance.com",
+];
+let binanceHost = null;
+async function binanceFetch(path, headers) {
+  const order = binanceHost
+    ? [binanceHost, ...BINANCE_HOSTS.filter((h) => h !== binanceHost)]
+    : BINANCE_HOSTS;
+  let lastErr = null;
+  for (const host of order) {
+    try {
+      const r = await fetch(host + path, { headers });
+      if (r.ok) { binanceHost = host; return r; }
+      lastErr = new Error(`Binance ${r.status}`);
+    } catch (err) { lastErr = err; }
+  }
+  throw lastErr ?? new Error("Binance unreachable");
+}
+
+function isIbSymbol(symbol) {
+  const s = String(symbol || "").trim().toUpperCase();
+  return !isBinanceSymbol(s) && (
+    isIbFxSymbol(s)
+    || (/^[A-Z][A-Z0-9.\-]{0,9}$/.test(s) && !s.endsWith("-USD"))
+  );
+}
+
+function isIbFxSymbol(symbol) {
+  return /^([A-Z]{3})([A-Z]{3})=X$/.test(String(symbol || "").trim().toUpperCase());
+}
+
 function safeJoin(root, rel) {
   const joined = resolve(join(root, rel));
   const re = relative(root, joined);
@@ -62,6 +103,11 @@ async function handleYahoo(url, res) {
   if (!/^[A-Za-z0-9.^=_-]{1,32}$/.test(symbol)) {
     res.writeHead(400, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: "invalid symbol" }));
+    return;
+  }
+  if (isIbSymbol(symbol)) {
+    res.writeHead(400, { "content-type": "application/json" });
+    res.end(JSON.stringify({ error: `${symbol} is served by Interactive Brokers, not Yahoo Finance` }));
     return;
   }
   const allowedIntervals = new Set(["1m","5m","15m","30m","60m","90m","1h","4h","1d","1wk","1mo"]);
@@ -97,9 +143,13 @@ async function handleQuotes(url, res) {
       .map((s) => s.trim())
       .filter((s) => /^[A-Za-z0-9.^=_-]{1,32}$/.test(s))
       .slice(0, 60);
-  const binance = split(url.searchParams.get("binance"));
-  const yahoo = split(url.searchParams.get("yahoo"));
-  const ib = split(url.searchParams.get("ib"));
+  const requestedYahoo = split(url.searchParams.get("yahoo"));
+  const requestedIb = split(url.searchParams.get("ib"));
+  const requestedBinance = split(url.searchParams.get("binance"));
+  const allSymbols = [...requestedYahoo, ...requestedIb, ...requestedBinance];
+  const binance = [...new Set(allSymbols.filter(isBinanceSymbol))];
+  const ib = [...new Set(allSymbols.filter(isIbSymbol))];
+  const yahoo = [...new Set(allSymbols.filter((s) => !isIbSymbol(s) && !isBinanceSymbol(s)))];
   const quotes = {};
 
   if (binance.length) {
@@ -112,19 +162,19 @@ async function handleQuotes(url, res) {
     };
     try {
       const q = encodeURIComponent(JSON.stringify(binance));
-      const r = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbols=${q}`, { headers: ua });
-      if (r.ok) take(await r.json());
-      else {
-        // one bad symbol rejects the whole batch — retry individually
-        const settled = await Promise.allSettled(
-          binance.map(async (sym) => {
-            const rr = await fetch(`https://api.binance.com/api/v3/ticker/24hr?symbol=${sym}`, { headers: ua });
-            return rr.ok ? [await rr.json()] : [];
-          }),
-        );
-        for (const s of settled) if (s.status === "fulfilled") take(s.value);
-      }
-    } catch { /* network hiccup — next poll retries */ }
+      const r = await binanceFetch(`/api/v3/ticker/24hr?symbols=${q}`, ua);
+      take(await r.json());
+    } catch {
+      // one bad symbol rejects the whole batch, or the host failed — retry individually
+      await Promise.allSettled(
+        binance.map(async (sym) => {
+          try {
+            const rr = await binanceFetch(`/api/v3/ticker/24hr?symbol=${sym}`, ua);
+            take([await rr.json()]);
+          } catch { /* symbol unavailable */ }
+        }),
+      );
+    }
   }
 
   // Yahoo Finance batch "spark" endpoint — the v7/quote endpoint now requires
@@ -175,14 +225,15 @@ async function handleQuotes(url, res) {
 
   await fetchSpark(yahoo);
 
-  // IB bridge quotes (live FX via IBKR Pro). The bridge supplies the price but
-  // NO change%, and in this account its FX quotes are simply a subscribe-time
-  // snapshot that never refreshes — so use them only when fresh (≤3 min) and
-  // let Yahoo spark provide change% on top (price stays the IB live mid).
-  // Stale/missing symbols fall back to full spark (price + %).
-  const STALE_MS = 3 * 60_000;
-  const needYahooFallback = [];
-  const freshBridge = [];
+  // IB symbols stay on the bridge; missing or stale quotes are omitted rather
+  // than silently substituting delayed Yahoo values.
+  // Spot FX has no ticks between Friday's NY close and Sunday's open, so a
+  // 3-minute cutoff blanked every pair all weekend. FX therefore stays usable
+  // for a week (covers weekends/holidays) and is only *flagged* stale after
+  // 3 minutes, so the UI can dim it instead of dropping the row.
+  const FX_STALE_MS = 3 * 60_000;
+  const FX_MAX_AGE_MS = 7 * 24 * 60 * 60_000;
+  const STOCK_STALE_MS = 24 * 60 * 60_000;
   if (ib.length) {
     try {
       const syms = encodeURIComponent(ib.join(","));
@@ -192,26 +243,20 @@ async function handleQuotes(url, res) {
         const now = Date.now();
         for (const [sym, q] of Object.entries(j?.quotes ?? {})) {
           const price = typeof q?.price === "number" ? q.price : undefined;
+          const changePct = typeof q?.changePct === "number" ? q.changePct : undefined;
           const t = typeof q?.t === "number" ? q.t : 0;
-          if (price === undefined || now - t > STALE_MS) continue; // stale → spark below
-          quotes[sym] = { price, changePct: undefined };
-          freshBridge.push(sym);
+          const fx = isIbFxSymbol(sym);
+          const maxAge = fx ? FX_MAX_AGE_MS : STOCK_STALE_MS;
+          if (price === undefined || now - t > maxAge) continue;
+          quotes[sym] = {
+            price,
+            changePct,
+            delayed: q?.delayed === true,
+            stale: fx && now - t > FX_STALE_MS,
+          };
         }
       }
     } catch { /* bridge unreachable */ }
-    // Merge Yahoo's change% onto fresh bridge rows (IB has none). Price stays IB.
-    if (freshBridge.length) {
-      const m = await fetchSparkMap(freshBridge);
-      for (const [sym, q] of m) if (quotes[sym] && typeof q.pct === "number") quotes[sym].changePct = q.pct;
-    }
-    for (const sym of ib) if (!quotes[sym]) needYahooFallback.push(sym);
-  }
-  // Small batches (≤9) with a pause between them — Yahoo is likelier to honor
-  // them, and one dropped batch blanks only its chunk instead of all stocks.
-  const SPARK_CHUNK = 9;
-  for (let i = 0; i < needYahooFallback.length; i += SPARK_CHUNK) {
-    await fetchSpark(needYahooFallback.slice(i, i + SPARK_CHUNK));
-    if (i + SPARK_CHUNK < needYahooFallback.length) await new Promise((res) => setTimeout(res, 250));
   }
 
   res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
@@ -379,5 +424,5 @@ const server = http.createServer((req, res) => {
 server.listen(PORT, HOST, () => {
   console.log(`Multi-Chart local: http://localhost:${PORT}`);
   if (HOST === "0.0.0.0") console.log(`LAN / Tailscale:   http://<this-machine-ip>:${PORT}  (no auth — trusted networks only)`);
-  console.log(`Data: Binance REST/WS (realtime crypto) · IBKR Pro via bridge for stocks/FX (Yahoo spark fallback) · Yahoo spark for indices/commodities`);
+  console.log(`Data: Binance REST/WS (realtime crypto) · IBKR Pro via bridge for stocks/FX · Yahoo spark for indices/commodities`);
 });
