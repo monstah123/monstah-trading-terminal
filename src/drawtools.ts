@@ -15,6 +15,7 @@ export type ToolId =
   | "trend"
   | "ray"
   | "hline"
+  | "hray"       // horizontal ray: starts at the click, extends right
   | "vline"
   | "measure"
   | "rect"
@@ -89,6 +90,7 @@ export const WIDTHS = [1, 2, 3, 4];
 /** How many chart clicks a tool needs (single-click tools default to 1). */
 export const CLICK_COUNT: Partial<Record<ToolId, number>> = {
   line: 2, arrow: 2, trend: 2, ray: 2, measure: 2, rect: 2, ellipse: 2, circle: 2, fib: 2,
+  hray: 1,
   channel: 3, pitchfork: 3, fibext: 3, position: 3,
   volprofile: 2,
 };
@@ -248,6 +250,7 @@ export function hitTest(p: { x: number; y: number }, shape: Shape, d: DrawCtx): 
   switch (shape.kind) {
     case "dot": return Math.hypot(p.x - ax, p.y - ay) <= TOL + 3;
     case "hline": return Math.abs(p.y - ay) <= TOL;
+    case "hray": return p.x >= ax - TOL && Math.abs(p.y - ay) <= TOL;
     case "vline": return Math.abs(p.x - ax) <= TOL;
     case "text": return Math.abs(p.x - ax) <= 80 && Math.abs(p.y - ay) <= 16;
     case "line": {
@@ -455,6 +458,17 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.setLineDash(lineDash(shape.lineStyle, [6, 4]));
       ctx.beginPath(); ctx.moveTo(d.left, ay); ctx.lineTo(d.right, ay); ctx.stroke();
       ctx.setLineDash([]);
+      ctx.font = "10px sans-serif";
+      ctx.textAlign = "left"; ctx.textBaseline = "bottom";
+      ctx.fillText(shape.a.p.toFixed(2), d.right - 56, ay - 2);
+      break;
+    case "hray":
+      // TradingView's horizontal ray: anchored at the click and running right.
+      ctx.setLineDash(lineDash(shape.lineStyle));
+      ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(d.right, ay); ctx.stroke();
+      ctx.setLineDash([]);
+      // small anchor dot marks where the ray starts
+      ctx.beginPath(); ctx.arc(ax, ay, Math.max(2.5, shape.width), 0, Math.PI * 2); ctx.fill();
       ctx.font = "10px sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "bottom";
       ctx.fillText(shape.a.p.toFixed(2), d.right - 56, ay - 2);

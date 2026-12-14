@@ -857,6 +857,7 @@ const TOOL_DEFS: { id: ToolId; svg: string; title: string }[] = [
   { id: "trend", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="20" x2="20" y2="4"/><circle cx="4" cy="20" r="1.5" fill="currentColor" stroke="none"/><circle cx="20" cy="4" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "trend line" },
   { id: "ray", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="20" x2="20" y2="4"/><polyline points="12 4 20 4 20 12"/></svg>`, title: "ray (extends right)" },
   { id: "hline", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="12" x2="21" y2="12"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "horizontal line" },
+  { id: "hray", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="12" x2="21" y2="12"/><circle cx="4.5" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>`, title: "horizontal ray (extends right)" },
   { id: "vline", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="3" x2="12" y2="21"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "vertical line" },
   { id: "measure", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="4" y2="17"/><line x1="20" y1="7" x2="20" y2="17"/><line x1="4" y1="12" x2="20" y2="12"/><polyline points="7 9 4 12 7 15"/><polyline points="17 9 20 12 17 15"/></svg>`, title: "measure move (%Δ)" },
   { id: "rect", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="5" width="16" height="14" rx="1.5"/></svg>`, title: "rectangle" },
@@ -911,6 +912,7 @@ function applyTool(tool: ToolId): void {
   else if (tool === "eraser") setStatus("Eraser — click any drawing or price-alert line to delete it.");
   else if (tool === "alert") setStatus("🔔 Alert — click a price level; you'll get a sound + browser notification when price crosses it.");
   else if (tool === "brush") setStatus("Brush — press and drag on the chart to draw freehand.");
+  else if (tool === "hray") setStatus("Horizontal ray — click a price level; it extends right from that point.");
   else if (tool === "ellipse") setStatus("Ellipse — click two opposite corners. Right-click or Esc cancels.");
   else if (tool === "circle") setStatus("Circle — click the center, then a point on the edge. Right-click or Esc cancels.");
   else if (clicks >= 2) setStatus(`${tool} — click the chart ${clicks} times. Right-click or Esc cancels.`);

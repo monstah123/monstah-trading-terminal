@@ -1615,7 +1615,7 @@ export class ChartPane {
     });
     widthRow.append(widthLabel, width);
 
-    const lineStyleKinds: ToolId[] = ["line", "hline", "vline", "arrow", "trend", "ray", "fib"];
+    const lineStyleKinds: ToolId[] = ["line", "hline", "hray", "vline", "arrow", "trend", "ray", "fib"];
     const styleRow = document.createElement("div");
     styleRow.className = "ind-param-row";
     const styleLabel = document.createElement("label");
@@ -2945,6 +2945,7 @@ export class ChartPane {
       let hit = hitTest({ x, y }, s, d);
       if (!hit && touch) {
         if (s.kind === "hline") hit = Math.abs(y - px[0].y) <= tol;
+        else if (s.kind === "hray") hit = x >= px[0].x - tol && Math.abs(y - px[0].y) <= tol;
         else if (s.kind === "vline") hit = Math.abs(x - px[0].x) <= tol;
         else if (px.length === 1) hit = Math.hypot(x - px[0].x, y - px[0].y) <= tol;
         else {
@@ -2956,7 +2957,7 @@ export class ChartPane {
       if (!hit) continue;
       return {
         id: s.id,
-        axis: s.kind === "hline" ? "y" : s.kind === "vline" ? "x" : "both",
+        axis: s.kind === "hline" || s.kind === "hray" ? "y" : s.kind === "vline" ? "x" : "both",
         startT: this.timeAtX(x) ?? 0,
         startP: this.priceAtY(y),
         orig: pts.map((a) => ({ ...a })),
@@ -3045,7 +3046,7 @@ export class ChartPane {
         this.canvas.style.cursor = "pointer";
       } else if (hoveredLocked) {
         this.canvas.style.cursor = "not-allowed";
-      } else if (hoveredKind === "hline") {
+      } else if (hoveredKind === "hline" || hoveredKind === "hray") {
         this.canvas.style.cursor = "ns-resize";
       } else if (hoveredKind === "vline") {
         this.canvas.style.cursor = "ew-resize";
@@ -3476,7 +3477,7 @@ export class ChartPane {
     const anchor = this.magnetOn ? (this.snapAnchor(x, y) ?? { t: rawT, p: rawP }) : { t: rawT, p: rawP };
     const t = anchor.t, p = anchor.p;
 
-    const lineStyleTools: ToolId[] = ["line", "hline", "vline", "arrow", "trend", "ray"];
+    const lineStyleTools: ToolId[] = ["line", "hline", "hray", "vline", "arrow", "trend", "ray"];
     let lineStyle: NonNullable<Shape["lineStyle"]> | undefined;
     if (lineStyleTools.includes(this.drawTool)) {
       try {
@@ -3491,6 +3492,7 @@ export class ChartPane {
     switch (this.drawTool) {
       case "dot": this.commitDrawing("dot", [{ t, p }]); return;
       case "hline": this.commitDrawing("hline", [{ t, p }], undefined, lineStyle); return;
+      case "hray": this.commitDrawing("hray", [{ t, p }], undefined, lineStyle); return;
       case "vline": this.commitDrawing("vline", [{ t, p }], undefined, lineStyle); return;
       case "text": {
         const v = window.prompt("Label text:", "");
