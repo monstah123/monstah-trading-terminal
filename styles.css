@@ -1492,6 +1492,19 @@ body.matrix-mode #watchlist .wl-add input:focus { outline: 1px solid #00ff66; }
   color: var(--muted-2);
 }
 .fib-level-row { padding: 3px 8px; gap: 8px; }
+.fib-level-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 8px 1px;
+  font-size: 8px;
+  letter-spacing: 0.07em;
+  text-transform: uppercase;
+  color: var(--muted-2);
+}
+.fib-level-head-name { flex: 1; }
+.fib-level-head span:not(.fib-level-head-name) { flex: 0 0 22px; text-align: center; }
+.fib-level-head span:last-child { flex: 0 0 18px; }
 .fib-level-check {
   flex: 1;
   display: flex;

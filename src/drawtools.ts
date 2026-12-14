@@ -74,6 +74,8 @@ export interface Shape {
   fibRightT?: number;
   /** per-level visibility (aligned with fibLevels); true = hidden */
   fibHidden?: boolean[];
+  /** per-level background band colors (aligned with fibLevels) */
+  fibBgColors?: string[];
   /** colored bands between consecutive levels (off by default) */
   fibBackground?: boolean;
 }
@@ -383,18 +385,22 @@ const fmtPriceLabel = (v: number): string => {
 export const FIB_LEVELS = [0, 0.236, 0.382, 0.5, 0.618, 0.764, 1];
 export const FIB_COLORS = ["#787b86", "#f23645", "#ff9800", "#4caf50", "#2962ff", "#9c27b0", "#787b86"];
 
-/** Resolve a shape's fib levels/colors/widths with TradingView-style defaults. */
+/** Resolve a shape's fib levels, line/background colors and widths with TV-style defaults. */
 export function fibConfig(shape: Shape): {
   levels: number[];
   colors: string[];
   widths: number[];
   hidden: boolean[];
+  bgColors: string[];
 } {
   const levels = shape.fibLevels && shape.fibLevels.length > 0 ? shape.fibLevels : FIB_LEVELS;
   const colors = levels.map((_, i) => shape.fibColors?.[i] ?? FIB_COLORS[i % FIB_COLORS.length] ?? shape.color);
   const widths = levels.map((_, i) => shape.fibWidths?.[i] ?? 1);
   const hidden = levels.map((_, i) => shape.fibHidden?.[i] === true);
-  return { levels, colors, widths, hidden };
+  // TradingView keeps a separate background swatch per level; it starts as the
+  // level's own color and can be recolored independently.
+  const bgColors = levels.map((_, i) => shape.fibBgColors?.[i] ?? colors[i] ?? shape.color);
+  return { levels, colors, widths, hidden, bgColors };
 }
 
 /** Ratio label the way TradingView prints it: 0, 0.236, 0.5, 1 … */
@@ -757,7 +763,7 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
     case "fib": {
       if (pts.length < 2) break;
       const P = palette();
-      const { levels, colors, widths, hidden } = fibConfig(shape);
+      const { levels, colors, widths, hidden, bgColors } = fibConfig(shape);
       const showLabels = shape.fibLabels !== false;
       const reverse = shape.fibReverse === true;
       const ax = pts[0][0], ay = pts[0][1];
@@ -784,16 +790,17 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       if (lineRight <= startX) break;
       const span = lineRight - startX;
 
-      // Optional background: soft tinted bands between consecutive visible levels.
+      // Optional background: TradingView-style tinted bands between consecutive
+      // visible levels, each using that level's own background swatch color.
       if (shape.fibBackground === true) {
         const bands = levels
-          .map((lv, i) => ({ y: yAt(lv), color: colors[i] ?? shape.color, hidden: hidden[i] }))
+          .map((lv, i) => ({ y: yAt(lv), color: bgColors[i] ?? shape.color, hidden: hidden[i] }))
           .filter((band) => !band.hidden)
           .sort((m, n) => m.y - n.y);
         for (let i = 0; i + 1 < bands.length; i++) {
           const h = bands[i + 1].y - bands[i].y;
           if (h > 0) {
-            ctx.fillStyle = alphaColor(bands[i].color, 0.09);
+            ctx.fillStyle = alphaColor(bands[i].color, 0.18);
             ctx.fillRect(startX, bands[i].y, span, h);
           }
         }

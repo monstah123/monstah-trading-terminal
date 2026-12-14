@@ -1331,25 +1331,28 @@ export class ChartPane {
     };
 
     const isFib = shape.kind === "fib";
-    /** Replace a fib's levels/colors/widths/visibility, staying sorted by ratio. */
+    /** Replace a fib's levels/colors/widths/visibility/backgrounds, sorted by ratio. */
     const writeFibLevels = (
       current: Shape,
       levels: number[],
       colors: string[],
       widths: number[],
       hidden: boolean[],
+      bgColors: string[],
     ): void => {
       const entries = levels.map((level, i) => ({
         level,
         color: colors[i] ?? FIB_COLORS[i % FIB_COLORS.length] ?? current.color,
         width: widths[i] ?? 1,
         hidden: hidden[i] === true,
+        bgColor: bgColors[i] ?? colors[i] ?? current.color,
       }));
       entries.sort((a, b) => a.level - b.level);
       current.fibLevels = entries.map((e) => e.level);
       current.fibColors = entries.map((e) => e.color);
       current.fibWidths = entries.map((e) => e.width);
       current.fibHidden = entries.map((e) => e.hidden);
+      current.fibBgColors = entries.map((e) => e.bgColor);
     };
 
     const fibLevelsBox = document.createElement("div");
@@ -1359,6 +1362,21 @@ export class ChartPane {
       const current = this.shapes.find((item) => item.id === shape.id);
       if (!current) return;
       const cfg = fibConfig(current);
+
+      // column captions: level · line color · background color
+      const head = document.createElement("div");
+      head.className = "fib-level-head";
+      const headName = document.createElement("span");
+      headName.className = "fib-level-head-name";
+      headName.textContent = "Level";
+      const headLine = document.createElement("span");
+      headLine.textContent = "Line";
+      const headBg = document.createElement("span");
+      headBg.textContent = "BG";
+      const headDel = document.createElement("span");
+      head.append(headName, headLine, headBg, headDel);
+      fibLevelsBox.append(head);
+
       cfg.levels.forEach((lv, index) => {
         const row = document.createElement("div");
         row.className = "ind-param-row fib-level-row";
@@ -1387,12 +1405,29 @@ export class ChartPane {
         color.className = "ind-param-color";
         color.type = "color";
         color.value = this.hexColor(cfg.colors[index] ?? current.color, "#2962ff");
+        color.title = `line color of ${fmtRatio(lv)} level`;
         color.setAttribute("aria-label", `Fibonacci ${fmtRatio(lv)} level color`);
         color.addEventListener("input", () => updateShape((item) => {
           const live = fibConfig(item);
           const colors = [...live.colors];
           colors[index] = color.value;
           item.fibColors = colors;
+        }));
+
+        // background band color (TradingView's second swatch on each level row)
+        const bg = document.createElement("input");
+        bg.className = "ind-param-color fib-level-bg";
+        bg.type = "color";
+        bg.value = this.hexColor(cfg.bgColors[index] ?? cfg.colors[index] ?? current.color, "#2962ff");
+        bg.title = `background color between ${fmtRatio(lv)} and the next level`;
+        bg.setAttribute("aria-label", `Fibonacci ${fmtRatio(lv)} background color`);
+        bg.addEventListener("input", () => updateShape((item) => {
+          const live = fibConfig(item);
+          const bgColors = [...live.bgColors];
+          bgColors[index] = bg.value;
+          item.fibBgColors = bgColors;
+          // recoloring a band implies the user wants to see backgrounds
+          item.fibBackground = true;
         }));
 
         const remove = document.createElement("button");
@@ -1411,12 +1446,13 @@ export class ChartPane {
               live.colors.filter((_, i) => i !== index),
               live.widths.filter((_, i) => i !== index),
               live.hidden.filter((_, i) => i !== index),
+              live.bgColors.filter((_, i) => i !== index),
             );
           });
           renderFibLevels();
         });
 
-        row.append(check, color, remove);
+        row.append(check, color, bg, remove);
         fibLevelsBox.append(row);
       });
     };
@@ -1466,12 +1502,14 @@ export class ChartPane {
           // prefer a palette color that is not in use yet, so added levels stand out
           const used = new Set(cfg.colors.map((c) => c.toLowerCase()));
           const free = FIB_COLORS.find((c) => !used.has(c.toLowerCase()));
+          const nextColor = free ?? FIB_COLORS[cfg.levels.length % FIB_COLORS.length] ?? item.color;
           writeFibLevels(
             item,
             [...cfg.levels, level],
-            [...cfg.colors, free ?? FIB_COLORS[cfg.levels.length % FIB_COLORS.length] ?? item.color],
+            [...cfg.colors, nextColor],
             [...cfg.widths, nextWidth],
             [...cfg.hidden, false],
+            [...cfg.bgColors, nextColor],
           );
         });
         addInput.value = "";
