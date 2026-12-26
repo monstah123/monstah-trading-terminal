@@ -9,6 +9,8 @@
     "serve": "node bin/serve.js",
     "serve:lan": "node bin/serve.js --lan",
     "ib": "node bin/ib-bridge.js",
+    "verify": "node bin/verify.mjs",
+    "check:calendar": "node bin/check-calendar.mjs",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

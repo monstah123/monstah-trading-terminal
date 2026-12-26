@@ -100,7 +100,23 @@ async function handleYahoo(url, res) {
   const symbol = (url.searchParams.get("symbol") || "").trim();
   const interval = (url.searchParams.get("interval") || "1d").trim();
   const range = (url.searchParams.get("range") || "6mo").trim();
-  if (!/^[A-Za-z0-9.^=_-]{1,32}$/.test(symbol)) {
+  // Yahoo does not serve these; map to the tickers it actually publishes.
+  const yahooAliases = new Map([
+    ["^US30", "^DJI"],
+    ["SP:US30", "^DJI"],
+    ["SP:SPX", "^GSPC"],
+    ["SP:NQ", "^NDX"],
+    ["SP:DJI", "^DJI"],
+    ["TVC:DJI", "^DJI"],
+    ["TVC:IXIC", "^IXIC"],
+    ["TVC:RUT", "^RUT"],
+    ["TVC:VIX", "^VIX"],
+    ["TVC:SPX", "^GSPC"],
+    ["TVC:NQ", "^NDX"],
+    ["TVC:US30", "^DJI"],
+  ]);
+  const yahooSymbol = yahooAliases.get(symbol) ?? symbol;
+  if (!/^[A-Za-z0-9.^=_-]{1,32}$/.test(yahooSymbol)) {
     res.writeHead(400, { "content-type": "application/json" });
     res.end(JSON.stringify({ error: "invalid symbol" }));
     return;
@@ -117,7 +133,7 @@ async function handleYahoo(url, res) {
     res.end(JSON.stringify({ error: "unsupported interval or range" }));
     return;
   }
-  const upstream = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(symbol)}?interval=${interval}&range=${range}&includePrePost=false`;
+  const upstream = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(yahooSymbol)}?interval=${interval}&range=${range}&includePrePost=false`;
   try {
     const r = await fetch(upstream, {
       headers: { "user-agent": "Mozilla/5.0 (compatible; multi-chart/1.0)" },
@@ -141,11 +157,26 @@ async function handleQuotes(url, res) {
     (raw || "")
       .split(",")
       .map((s) => s.trim())
-      .filter((s) => /^[A-Za-z0-9.^=_-]{1,32}$/.test(s))
+      .filter((s) => /^[A-Za-z0-9.^=_-]{1,32}$|^[A-Za-z]{2,4}:[A-Za-z0-9.^!]{1,24}$/.test(s))
       .slice(0, 60);
   const requestedYahoo = split(url.searchParams.get("yahoo"));
   const requestedIb = split(url.searchParams.get("ib"));
   const requestedBinance = split(url.searchParams.get("binance"));
+  // Yahoo does not serve these; map to the tickers it actually publishes.
+  const yahooAliases = new Map([
+    ["^US30", "^DJI"],          // Dow Jones Industrial Average
+    ["SP:US30", "^DJI"],        // TradingView: Dow 30
+    ["SP:SPX", "^GSPC"],        // TradingView: S&P 500
+    ["SP:NQ", "^NDX"],          // TradingView: Nasdaq 100
+    ["SP:DJI", "^DJI"],         // TradingView: Dow 30 alt
+    ["TVC:DJI", "^DJI"],        // TVC: Dow 30
+    ["TVC:IXIC", "^IXIC"],      // TVC: Nasdaq Composite
+    ["TVC:RUT", "^RUT"],        // TVC: Russell 2000
+    ["TVC:VIX", "^VIX"],        // TVC: VIX
+    ["TVC:SPX", "^GSPC"],       // TVC: S&P 500
+    ["TVC:NQ", "^NDX"],         // TVC: Nasdaq 100
+    ["TVC:US30", "^DJI"],       // TVC: Dow 30
+  ]);
   const allSymbols = [...requestedYahoo, ...requestedIb, ...requestedBinance];
   const binance = [...new Set(allSymbols.filter(isBinanceSymbol))];
   const ib = [...new Set(allSymbols.filter(isIbSymbol))];
@@ -219,8 +250,15 @@ async function handleQuotes(url, res) {
   };
   const fetchSpark = async (symbols) => {
     if (!symbols.length) return;
-    const m = await fetchSparkMap(symbols);
-    for (const [sym, q] of m) if (Number.isFinite(q.price)) quotes[sym] = { price: q.price, changePct: q.pct };
+    // Translate requested symbols to their Yahoo ticker (^US30 → ^DJI) for
+    // the actual request, then key the quote back onto the requested symbol
+    // so the watchlist still shows ^US30.
+    const pairs = symbols.map((sym) => [sym, yahooAliases.get(sym) ?? sym]);
+    const m = await fetchSparkMap(pairs.map(([, y]) => y));
+    for (const [sym, ySym] of pairs) {
+      const q = m.get(ySym);
+      if (q && Number.isFinite(q.price)) quotes[sym] = { price: q.price, changePct: q.pct };
+    }
   };
 
   await fetchSpark(yahoo);
@@ -263,18 +301,95 @@ async function handleQuotes(url, res) {
   res.end(JSON.stringify({ quotes }));
 }
 
-async function handleIb(url, res) {
+function readRequestBody(req, limit = 64 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on("data", (chunk) => {
+      size += chunk.length;
+      if (size > limit) {
+        reject(new Error("request body too large"));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+    req.on("error", reject);
+  });
+}
+
+function isLoopbackAddr(addr) {
+  const a = String(addr || "");
+  return a === "127.0.0.1" || a === "::1" || a === "::ffff:127.0.0.1";
+}
+
+// Order-mutating /api/ib POSTs (place, cancel, flatten, switch paper/live) are
+// accepted only from this computer and only as same-origin JSON. The app can
+// still be opened read-only over the LAN, but nobody on the network (and no
+// other website the browser visits) can trade through the proxy.
+function guardIbWrite(req, res) {
+  const deny = (status, error) => {
+    res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({ ok: false, error }));
+  };
+  if (!isLoopbackAddr(req.socket.remoteAddress)) {
+    deny(403, "Order actions are only accepted on this computer (127.0.0.1). Market data stays available on the LAN.");
+    return false;
+  }
+  const site = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+  if (site && site !== "same-origin" && site !== "none") {
+    deny(403, "Cross-site order request rejected.");
+    return false;
+  }
+  const origin = req.headers.origin;
+  if (origin) {
+    let ok = false;
+    try {
+      const u = new URL(String(origin));
+      const localHost = u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]" || u.hostname === "::1";
+      ok = u.protocol === "http:" && localHost && Number(u.port || 80) === PORT;
+    } catch { ok = false; }
+    if (!ok) {
+      deny(403, "Order request origin rejected.");
+      return false;
+    }
+  }
+  const ct = String(req.headers["content-type"] || "").toLowerCase();
+  if (!ct.startsWith("application/json")) {
+    deny(415, "Content-Type must be application/json");
+    return false;
+  }
+  return true;
+}
+
+async function handleIb(req, url, res) {
+  if (req.method === "POST" && !guardIbWrite(req, res)) return;
   const upstream = IB_BRIDGE + url.pathname.replace(/^\/api\/ib/, "") + (url.search || "");
+  // Deep replay history pages IB historical requests and can take a while on a
+  // cold cache; other bridge calls keep the tight 25 s timeout.
+  const timeoutMs = url.pathname === "/api/ib/history/deep" ? 240_000 : 25_000;
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 20_000);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const r = await fetch(upstream, { signal: controller.signal });
+    const init = { method: req.method, signal: controller.signal };
+    if (req.method === "POST") {
+      init.headers = { "content-type": "application/json" };
+      init.body = await readRequestBody(req);
+    }
+    const r = await fetch(upstream, init);
     const body = await r.text();
     res.writeHead(r.status, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(body);
   } catch {
-    res.writeHead(503, { "content-type": "application/json", "cache-control": "no-store" });
-    res.end(JSON.stringify({ connected: false, error: "IB bridge not running — start it with: npm run ib" }));
+    const timedOut = controller.signal.aborted;
+    res.writeHead(timedOut ? 504 : 503, { "content-type": "application/json", "cache-control": "no-store" });
+    res.end(JSON.stringify({
+      connected: false,
+      error: timedOut
+        ? "IB bridge timed out — check the order gateway and the bridge log"
+        : "IB bridge not running — start it with: npm run ib",
+    }));
   } finally {
     clearTimeout(timer);
   }
@@ -287,12 +402,14 @@ const FF_URLS = {
   next: "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
 };
 const ffCache = new Map(); // week -> { at, body }
-const FF_TTL_MS = 5 * 60_000;
+const FF_TTL_MS = 15 * 60_000;
+const TV_TTL_MS = 5 * 60_000;
 
 async function handleFfCalendar(url, res) {
   const week = url.searchParams.get("week") === "next" ? "next" : "this";
+  const force = url.searchParams.get("force") === "1";
   const hit = ffCache.get(week);
-  if (hit && Date.now() - hit.at < FF_TTL_MS) {
+  if (!force && hit && Date.now() - hit.at < FF_TTL_MS) {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
     res.end(hit.body);
     return;
@@ -322,6 +439,11 @@ async function handleFfCalendar(url, res) {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
     res.end(body);
   } catch (err) {
+    if (hit) {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
+      res.end(hit.body);
+      return;
+    }
     res.writeHead(502, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify({ error: "forex factory fetch failed", detail: String(err).slice(0, 200) }));
   }
@@ -335,6 +457,7 @@ const TV_CAL_URL = "https://economic-calendar.tradingview.com/events";
 const tvCache = new Map(); // from|to -> { at, body }
 
 async function handleTvCalendar(url, res) {
+  const force = url.searchParams.get("force") === "1";
   const from = new Date(url.searchParams.get("from") || "");
   const to = new Date(url.searchParams.get("to") || "");
   const span = to.getTime() - from.getTime();
@@ -346,7 +469,7 @@ async function handleTvCalendar(url, res) {
   const fromIso = from.toISOString(), toIso = to.toISOString();
   const key = `${fromIso}|${toIso}`;
   const hit = tvCache.get(key);
-  if (hit && Date.now() - hit.at < FF_TTL_MS) {
+  if (!force && hit && Date.now() - hit.at < TV_TTL_MS) {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
     res.end(hit.body);
     return;
@@ -372,6 +495,11 @@ async function handleTvCalendar(url, res) {
     res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
     res.end(body);
   } catch (err) {
+    if (hit) {
+      res.writeHead(200, { "content-type": "application/json", "cache-control": "public, max-age=60" });
+      res.end(hit.body);
+      return;
+    }
     res.writeHead(502, { "content-type": "application/json", "cache-control": "no-store" });
     res.end(JSON.stringify({ error: "calendar history fetch failed", detail: String(err).slice(0, 200) }));
   }
@@ -397,8 +525,8 @@ const server = http.createServer((req, res) => {
         await handleTvCalendar(url, res);
         return;
       }
-      if (url.pathname.startsWith("/api/ib/") && req.method === "GET") {
-        await handleIb(url, res);
+      if (url.pathname.startsWith("/api/ib/") && (req.method === "GET" || req.method === "POST")) {
+        await handleIb(req, url, res);
         return;
       }
       if (url.pathname === "/favicon.ico") {

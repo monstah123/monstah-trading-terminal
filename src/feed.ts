@@ -6,7 +6,7 @@
 //   Yahoo is proxied through bin/serve.js to avoid CORS failures
 // No API key required anywhere.
 // ────────────────────────────────────────────────────────────────────
-import { TF, MAX_BARS } from "./constants.js";
+import { TF, MAX_BARS, toYahooTicker } from "./constants.js";
 import type { Candle, Timeframe } from "./types.js";
 
 // Binance REST/WS hosts with automatic fallback (geo-block resilient).
@@ -157,6 +157,27 @@ export async function loadIbHistory(symbol: string, tf: Timeframe): Promise<Cand
   return Array.isArray(j.candles) ? normalizeCandles(j.candles) : [];
 }
 
+/**
+ * Deep FX history for the bar-replay backtester. The IB bridge paginates
+ * reqHistoricalData backwards (paced) and caches the assembled series on disk,
+ * so the first call for a symbol/timeframe can take several seconds.
+ */
+export async function loadIbDeepHistory(symbol: string, tf: Timeframe): Promise<Candle[]> {
+  const url = `/api/ib/history/deep?symbol=${encodeURIComponent(symbol.toUpperCase())}&tf=${encodeURIComponent(tf)}`;
+  const r = await fetch(url, { cache: "no-store" });
+  if (!r.ok) {
+    const detail = await r.text().catch(() => "");
+    let msg = detail.slice(0, 200);
+    try {
+      const j = JSON.parse(detail) as { error?: string };
+      if (j && typeof j.error === "string") msg = j.error;
+    } catch { /* not JSON — keep raw text */ }
+    throw new Error(`deep history ${r.status}: ${msg || "bridge error"}`);
+  }
+  const j = (await r.json()) as { candles?: Candle[] };
+  return Array.isArray(j.candles) ? normalizeCandles(j.candles) : [];
+}
+
 /** Latest live 1-minute bar aggregated by the bridge from IB ticks. */
 export async function loadIbCandles(symbol: string): Promise<Candle[]> {
   const r = await fetch(`/api/ib/candles?symbols=${encodeURIComponent(symbol.toUpperCase())}`, { cache: "no-store" });
@@ -275,9 +296,17 @@ async function fetchYahooHistory(symbol: string, tf: Timeframe, rangeOverride?: 
     }
   };
   let body = await getChart(symbol);
-  if (!body?.chart?.result?.[0]?.timestamp?.length && symbol.includes(".")) {
+  if (!body?.chart?.result?.[0]?.timestamp?.length) {
+    // Yahoo does not serve ^US30; the Dow Jones Industrial Average (^DJI) is
+    // the same index. TradingView-style tickers (SP:US30) resolve the same way.
+    const yahooTicker = toYahooTicker(symbol);
+    if (yahooTicker !== symbol) {
+      body = await getChart(yahooTicker);
+    }
     // Yahoo stores US class shares with a dash (BRK.B → BRK-B)
-    body = await getChart(symbol.replace(/\./g, "-"));
+    if (!body?.chart?.result?.[0]?.timestamp?.length && symbol.includes(".")) {
+      body = await getChart(symbol.replace(/\./g, "-"));
+    }
   }
   const block = body?.chart?.result?.[0];
   if (!block?.timestamp?.length) throw new Error("Yahoo returned no chart data for " + symbol);

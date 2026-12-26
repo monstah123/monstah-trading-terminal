@@ -14,6 +14,7 @@ export type ToolId =
   | "arrow"
   | "trend"
   | "ray"
+  | "path"       // multi-point connected path
   | "hline"
   | "hray"       // horizontal ray: starts at the click, extends right
   | "vline"
@@ -90,6 +91,7 @@ export const WIDTHS = [1, 2, 3, 4];
 /** How many chart clicks a tool needs (single-click tools default to 1). */
 export const CLICK_COUNT: Partial<Record<ToolId, number>> = {
   line: 2, arrow: 2, trend: 2, ray: 2, measure: 2, rect: 2, ellipse: 2, circle: 2, fib: 2,
+  path: 1,
   hray: 1,
   channel: 3, pitchfork: 3, fibext: 3, position: 3,
   volprofile: 2,
@@ -253,13 +255,29 @@ export function hitTest(p: { x: number; y: number }, shape: Shape, d: DrawCtx): 
     case "hray": return p.x >= ax - TOL && Math.abs(p.y - ay) <= TOL;
     case "vline": return Math.abs(p.x - ax) <= TOL;
     case "text": return Math.abs(p.x - ax) <= 80 && Math.abs(p.y - ay) <= 16;
-    case "line": {
+    case "line":
+    case "trend":
+    case "ray": {
       if (pts.length < 2) return false;
-      return distToSeg(p.x, p.y, pts[0][0], pts[0][1], pts[1][0], pts[1][1]) <= TOL;
+      const [x1, y1] = pts[0];
+      const [x2, y2] = pts[1];
+      const leftOn = shape.extendLeft === true;
+      const rightOn = shape.kind === "ray" || shape.extendRight === true;
+      const minX = leftOn ? d.left : Math.min(x1, x2);
+      const maxX = rightOn ? d.right : Math.max(x1, x2);
+      if (p.x < minX - TOL || p.x > maxX + TOL) return false;
+      const dx = x2 - x1;
+      if (Math.abs(dx) < 0.001) return Math.abs(p.x - x1) <= TOL;
+      const slope = (y2 - y1) / dx;
+      return Math.abs(p.y - (y1 + slope * (p.x - x1))) <= TOL;
     }
-    case "brush": {
+    case "brush":
+    case "path": {
       for (let i = 1; i < pts.length; i++) {
         if (distToSeg(p.x, p.y, pts[i - 1][0], pts[i - 1][1], pts[i][0], pts[i][1]) <= TOL) return true;
+      }
+      for (const point of pts) {
+        if (Math.hypot(p.x - point[0], p.y - point[1]) <= TOL + 4) return true;
       }
       return false;
     }
@@ -377,7 +395,7 @@ const fmtNum = (n: number): string => `${n >= 0 ? "+" : ""}${Math.round(n * 100)
 const fmtPriceLabel = (v: number): string => {
   if (!Number.isFinite(v)) return "—";
   const a = Math.abs(v);
-  if (a >= 1000) return v.toFixed(2);
+  if (a >= 1000) return v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (a >= 10) return v.toFixed(3);
   if (a >= 1) return v.toFixed(4);
   if (a >= 0.01) return v.toFixed(5);
@@ -450,6 +468,26 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
   ctx.lineWidth = shape.width;
   ctx.lineCap = "round";
   ctx.lineJoin = "round";
+  /** Stretch a 2-point segment to the chart edges when the shape asks for it. */
+  const extendSegment = (
+    x1: number, y1: number, x2: number, y2: number, left: boolean, right: boolean,
+  ): void => {
+    const dx = x2 - x1;
+    const dir = y2 >= y1 ? 1 : -1;
+    const toward = (fromX: number, fromY: number, x: number): void => {
+      ctx.beginPath();
+      ctx.moveTo(fromX, fromY);
+      if (Math.abs(dx) < 0.001) {
+        ctx.lineTo(fromX, dir > 0 ? d.bottom + 8 : d.top - 8);
+      } else {
+        const slope = (y2 - y1) / dx;
+        ctx.lineTo(x, fromY + slope * (x - fromX));
+      }
+      ctx.stroke();
+    };
+    if (left) toward(x1, y1, d.left - 8);
+    if (right) toward(x2, y2, d.right + 8);
+  };
   switch (shape.kind) {
     case "dot":
       ctx.beginPath(); ctx.arc(ax, ay, Math.max(3, shape.width + 1.5), 0, Math.PI * 2); ctx.fill();
@@ -460,7 +498,7 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.setLineDash([]);
       ctx.font = "10px sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "bottom";
-      ctx.fillText(shape.a.p.toFixed(2), d.right - 56, ay - 2);
+      ctx.fillText(fmtPriceLabel(shape.a.p), d.right - 56, ay - 2);
       break;
     case "hray":
       // TradingView's horizontal ray: anchored at the click and running right.
@@ -471,7 +509,7 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.beginPath(); ctx.arc(ax, ay, Math.max(2.5, shape.width), 0, Math.PI * 2); ctx.fill();
       ctx.font = "10px sans-serif";
       ctx.textAlign = "left"; ctx.textBaseline = "bottom";
-      ctx.fillText(shape.a.p.toFixed(2), d.right - 56, ay - 2);
+      ctx.fillText(fmtPriceLabel(shape.a.p), d.right - 56, ay - 2);
       break;
     case "vline":
       ctx.setLineDash(lineDash(shape.lineStyle, [6, 4]));
@@ -496,13 +534,10 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       if (pts.length < 2) break;
       ctx.setLineDash(lineDash(shape.lineStyle));
       ctx.beginPath(); ctx.moveTo(ax, ay); ctx.lineTo(bx, by); ctx.stroke();
-      if (shape.kind === "ray" && bx !== ax) {
-        const slope = (by - ay) / (bx - ax);
-        ctx.beginPath();
-        ctx.moveTo(bx, by);
-        ctx.lineTo(d.right + 200, by + slope * (d.right + 200 - bx));
-        ctx.stroke();
-      }
+      // rays always run to the right edge; trend lines honour the properties
+      extendSegment(ax, ay, bx, by,
+        shape.extendLeft === true,
+        shape.kind === "ray" || shape.extendRight === true);
       ctx.setLineDash([]);
       break;
     }
@@ -861,12 +896,18 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       }
       break;
     }
-    case "brush": {
+    case "brush":
+    case "path": {
       if (pts.length < 2) break;
       ctx.beginPath();
       ctx.moveTo(pts[0][0], pts[0][1]);
       for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i][0], pts[i][1]);
       ctx.stroke();
+      if (shape.kind === "path") {
+        for (const [x, y] of pts) {
+          ctx.beginPath(); ctx.arc(x, y, Math.max(3, shape.width + 1), 0, Math.PI * 2); ctx.fill();
+        }
+      }
       break;
     }
     case "channel": {
@@ -1027,6 +1068,8 @@ export function drawShape(shape: Shape, d: DrawCtx): void {
       ctx.strokeStyle = shape.color;
       ctx.lineWidth = shape.width;
       ctx.stroke();
+      extendSegment(pts[0][0], pts[0][1], pts[1][0], pts[1][1],
+        shape.extendLeft === true, shape.extendRight === true);
       ctx.setLineDash([]);
       break;
     }

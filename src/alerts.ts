@@ -134,6 +134,44 @@ function ringAlarm(): void {
   else start();
 }
 
+/** Short two-note chime for event alerts (gap formed, price entered a zone). */
+function chime(): void {
+  const ctx = audio();
+  if (!ctx) return;
+  const start = () => {
+    if (ctx.state !== "running") return;
+    const master = ctx.createGain();
+    master.gain.value = 1;
+    master.connect(ctx.destination);
+    const now = ctx.currentTime + 0.02;
+    [987.8, 1318.5].forEach((freq, i) => {
+      const at = now + i * 0.14;
+      const osc = ctx.createOscillator();
+      const env = ctx.createGain();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(freq, at);
+      env.gain.setValueAtTime(0.0001, at);
+      env.gain.exponentialRampToValueAtTime(0.12, at + 0.015);
+      env.gain.exponentialRampToValueAtTime(0.0001, at + 0.18);
+      osc.connect(env);
+      env.connect(master);
+      osc.start(at);
+      osc.stop(at + 0.2);
+    });
+    window.setTimeout(() => { try { master.disconnect(); } catch { /* gone */ } }, 900);
+  };
+  if (ctx.state === "suspended") void ctx.resume().then(start).catch(() => { /* blocked */ });
+  else start();
+}
+
+/** One-shot event alert (indicator events like FVG formed / zone touched).
+ *  Not stored in the price-alert list — just toast + optional browser notification. */
+export function notifyEvent(title: string, body: string, opts: { sound?: boolean } = {}): void {
+  notifyBrowser(title, body);
+  toast(`${title} — ${body}`, "info", 6000);
+  if (opts.sound !== false) chime();
+}
+
 export function ensureNotificationPermission(): void {
   try {
     if (typeof Notification === "undefined") return;
@@ -150,7 +188,7 @@ function notifyBrowser(title: string, body: string): void {
 }
 
 let toastHost: HTMLElement | null = null;
-function toast(text: string, kind: "alert" | "info" = "info", holdMs = 4200, onTap?: () => void): void {
+export function toast(text: string, kind: "alert" | "info" = "info", holdMs = 4200, onTap?: () => void): void {
   if (!toastHost) {
     toastHost = document.createElement("div");
     toastHost.id = "toastHost";
@@ -171,7 +209,8 @@ function toast(text: string, kind: "alert" | "info" = "info", holdMs = 4200, onT
 }
 
 // ─── checking ────────────────────────────────────────────────────────
-const fmt = (v: number): string => (v >= 1000 ? v.toFixed(2) : v >= 1 ? v.toFixed(3) : v.toFixed(5));
+const fmt = (v: number): string =>
+  (v >= 1000 ? v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : v >= 1 ? v.toFixed(3) : v.toFixed(5));
 
 /** Feed the latest price; fires + removes alerts crossed since the previous tick. */
 export function checkPrice(symbol: string, price: number): PriceAlert[] {

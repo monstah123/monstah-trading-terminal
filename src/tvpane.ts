@@ -33,13 +33,23 @@ declare global {
 // ─── symbol / timeframe translation ──────────────────────────────────
 // The rest of the app speaks its native symbols (BTCUSDT, EURUSD=X, ^GSPC,
 // GC=F, AAPL). TradingView wants EXCHANGE:TICKER (or a resolvable ticker).
+import { YAHOO_TO_TV_TICKER, TV_TICKER_TO_YAHOO } from "./constants.js";
+
 const INDEX_TO_TV: Record<string, string> = {
   "^GSPC": "SP:SPX",
+  "^NDX": "SP:NQ",
   "^DJI": "TVC:DJI",
+  "^US30": "SP:US30",
   "^IXIC": "TVC:IXIC",
   "^RUT": "TVC:RUT",
   "^VIX": "TVC:VIX",
 };
+
+// Merge the TV_TICKER_TO_YAHOO reverse map for any future additions.
+const REV_TV_TO_YAHOO: Record<string, string> = {};
+for (const [tv, yahoo] of Object.entries(TV_TICKER_TO_YAHOO)) {
+  REV_TV_TO_YAHOO[yahoo] = tv;
+}
 
 const FUTURES_TO_TV: Record<string, string> = {
   "GC=F": "COMEX:GC1!",

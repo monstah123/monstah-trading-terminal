@@ -9,7 +9,7 @@
 type Source = "Forex Factory" | "TradingView";
 type WeekTab = "prev" | "this" | "next" | null;
 
-interface FfEvent {
+export interface FfEvent {
   title: string;
   country: string;
   date: string;
@@ -17,6 +17,10 @@ interface FfEvent {
   forecast: string;
   previous: string;
   actual: string;
+  /** TradingView's unscaled values (e.g. 181000 for "181K") for unit-correct matching. */
+  rawActual?: number;
+  rawForecast?: number;
+  rawPrevious?: number;
 }
 
 const CURRENCIES = ["ALL", "USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "CNY", "NZD"];
@@ -94,7 +98,16 @@ const asTvEvent = (v: unknown): FfEvent | null => {
   const date = asText(r.date);
   if (!title || !date || !Number.isFinite(new Date(date).getTime())) return null;
   const importance = Number(r.importance);
-  const level = importance >= 1 ? "High" : importance === 0 ? "Medium" : "Low";
+  // Forex Factory rates the headline PPI prints as High; TradingView sometimes
+  // stores them as Medium, so align the two feeds for the impact filter.
+  const level = /\b(core ppi|ppi) (mom|m\/m)\b/i.test(title)
+    ? "High"
+    : importance >= 1 ? "High" : importance === 0 ? "Medium" : "Low";
+  const raw = (v: unknown): number | undefined => {
+    if (v === null || v === undefined || v === "") return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  };
   return {
     title,
     country: asText(r.currency) || COUNTRY_CCY[asText(r.country)] || asText(r.country) || "ALL",
@@ -103,6 +116,9 @@ const asTvEvent = (v: unknown): FfEvent | null => {
     forecast: tvValue(r.forecast, asText(r.unit)),
     previous: tvValue(r.previous, asText(r.unit)),
     actual: tvValue(r.actual, asText(r.unit)),
+    rawActual: raw(r.actualRaw),
+    rawForecast: raw(r.forecastRaw),
+    rawPrevious: raw(r.previousRaw),
   };
 };
 
@@ -273,6 +289,174 @@ function apply(list: FfEvent[], from: Source, key: string, seq: number, nextEl: 
   render();
 }
 
+/** Lowercase words with MoM/QoQ/YoY spellings and punctuation normalized. */
+function titleTokens(s: string): string[] {
+  return s
+    .toLowerCase()
+    .replace(/\bq\/q\b|\bqoq\b/g, "qq")
+    .replace(/\by\/y\b|\byoy\b/g, "yy")
+    .replace(/\bm\/m\b|\bmom\b/g, "mm")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+}
+
+function normTitle(s: string): string {
+  return titleTokens(s).join("");
+}
+
+/** Same words ignoring order (e.g. "Final GDP Price Index q/q" vs "GDP Price Index QoQ Final"). */
+function looseTitle(s: string): string {
+  return titleTokens(s).sort().join("");
+}
+
+/** Forex Factory and TradingView use different names for some of the same releases. */
+const TV_TITLE_ALIASES: Array<[RegExp, string]> = [
+  [/^final gdp (?:q\/q|qoq)$/i, "GDP Growth Rate QoQ Final"],
+  [/^core durable goods orders m\/m$/i, "Durable Goods Orders Ex Transp MoM"],
+  [/^unemployment claims$/i, "Initial Jobless Claims"],
+  [/^crude oil inventories$/i, "EIA Crude Oil Stocks Change"],
+  [/^natural gas storage$/i, "EIA Natural Gas Stocks Change"],
+  [/^nhpi m\/m$/i, "New Housing Price Index MoM"],
+  [/^gdp m\/m$/i, "Monthly GDP MoM"],
+  [/^richmond manufacturing index$/i, "Richmond Fed Composite Index"],
+  [/^cbi realized sales$/i, "CBI Distributive Trades"],
+  [/^1-y loan prime rate$/i, "Loan Prime Rate 1Y"],
+  [/^5-y loan prime rate$/i, "Loan Prime Rate 5Y"],
+  [/^sppi y\/y$/i, "Services PPI YoY"],
+  [/^adp weekly employment change$/i, "ADP Employment Change Weekly"],
+  [/^consumer confidence$/i, "Consumer Confidence Flash"],
+  [/^public sector net borrowing$/i, "Public Sector Net Borrowing Ex Banks"],
+];
+
+function tvAliases(title: string): string[] {
+  const t = title.trim();
+  const out: string[] = [];
+  for (const [re, tv] of TV_TITLE_ALIASES) if (re.test(t)) out.push(tv);
+  return out;
+}
+
+const UNIT_SCALE: Record<string, number> = { K: 1e3, M: 1e6, B: 1e9, T: 1e12 };
+
+/**
+ * Format TradingView's actual using Forex Factory's units for the row
+ * (181K rather than 181, 0.83M rather than 0.828) so A/F/P stay comparable.
+ */
+function actualFor(base: FfEvent, tv: FfEvent): string {
+  if (!tv.actual) return "";
+  const unitOf = (s: string): string => /^\s*-?[\d.,]+\s*([A-Za-z%]+)\s*$/.exec(s)?.[1] ?? "";
+  const unit = unitOf(base.forecast) || unitOf(base.previous);
+  const scale = unit ? UNIT_SCALE[unit.toUpperCase()] : undefined;
+  if (scale && typeof tv.rawActual === "number" && Number.isFinite(tv.rawActual)) {
+    const v = tv.rawActual / scale;
+    const abs = Math.abs(v);
+    const text = abs >= 100 ? String(Math.round(v)) : String(Math.round(v * 100) / 100);
+    return `${text}${unit}`;
+  }
+  return tv.actual;
+}
+
+/** Fill missing actual values in the Forex Factory list from TradingView rows. */
+function mergeActuals(base: FfEvent[], extra: FfEvent[]): FfEvent[] {
+  if (!extra.length) return base;
+  const add = (m: Map<string, FfEvent[]>, key: string, e: FfEvent): void => {
+    const list = m.get(key);
+    if (list) list.push(e); else m.set(key, [e]);
+  };
+  const byExact = new Map<string, FfEvent[]>();
+  const byLoose = new Map<string, FfEvent[]>();
+  const byMinute = new Map<string, FfEvent[]>();
+  for (const e of extra) {
+    const t = new Date(e.date).getTime();
+    const at = `${e.country}|${t}`;
+    add(byMinute, at, e);
+    if (!e.actual) continue;
+    add(byExact, `${at}|${normTitle(e.title)}`, e);
+    add(byLoose, `${at}|${looseTitle(e.title)}`, e);
+  }
+  const numeric = (s: string): number | null => {
+    const m = /^\s*(-?[\d.,]+)\s*([KMBT]?)\s*%?\s*$/i.exec(s.trim());
+    if (!m) return null;
+    const v = Number(m[1].replace(/,/g, ""));
+    if (!Number.isFinite(v)) return null;
+    return v * ({ K: 1e3, M: 1e6, B: 1e9, T: 1e12 }[m[2].toUpperCase()] ?? 1);
+  };
+  const closeNum = (a: number | null, b: number | undefined): boolean => {
+    if (a === null || b === undefined || !Number.isFinite(b)) return false;
+    return Math.abs(a - b) <= Math.max(Math.abs(a), Math.abs(b), 1) * 0.15;
+  };
+  const forecastMatches = (a: FfEvent, b: FfEvent): boolean =>
+    Boolean(a.forecast && a.forecast === b.forecast) || closeNum(numeric(a.forecast), b.rawForecast);
+  const previousMatches = (a: FfEvent, b: FfEvent): boolean =>
+    Boolean(a.previous && a.previous === b.previous) || closeNum(numeric(a.previous), b.rawPrevious);
+  // Prefer the candidate that agrees on forecast, then previous, when a feed
+  // carries two rows with the same name (e.g. opposite-sign revisions).
+  const pick = (a: FfEvent, list: FfEvent[] | undefined): FfEvent | null => {
+    if (!list || !list.length) return null;
+    return list.find((b) => forecastMatches(a, b))
+      ?? list.find((b) => previousMatches(a, b))
+      ?? list[0];
+  };
+  const merged = (a: FfEvent, b: FfEvent): FfEvent => ({ ...a, actual: actualFor(a, b) });
+
+  return base.map((e) => {
+    if (e.actual) return e;
+    const t = new Date(e.date).getTime();
+    const at = `${e.country}|${t}`;
+    const exact = pick(e, byExact.get(`${at}|${normTitle(e.title)}`));
+    if (exact) return merged(e, exact);
+    for (const alias of tvAliases(e.title)) {
+      const hit = pick(e, byExact.get(`${at}|${normTitle(alias)}`));
+      if (hit) return merged(e, hit);
+    }
+    // Word-order differences: only trust the match when the forecasts agree,
+    // so other indicators released at the same minute can't borrow the number.
+    const looseList = (byLoose.get(`${at}|${looseTitle(e.title)}`) ?? []).filter((b) => forecastMatches(e, b));
+    const loose = pick(e, looseList);
+    if (loose) return merged(e, loose);
+    // Forex Factory sometimes drops extra words TradingView keeps; accept a
+    // unique superset match at the same minute when the forecasts agree.
+    const baseTokens = new Set(titleTokens(e.title));
+    const sameTime = (byMinute.get(at) ?? []).filter((b) => b.actual && forecastMatches(e, b));
+    const subset = sameTime.filter((b) => {
+      const tvTokens = new Set(titleTokens(b.title));
+      return [...baseTokens].every((tok) => tvTokens.has(tok));
+    });
+    return subset.length === 1 ? merged(e, subset[0]) : e;
+  });
+}
+
+/**
+ * Pure feed-to-rows entry point shared with bin/check-calendar.mjs so the
+ * audit exercises the exact same matching/unit logic the calendar panel uses.
+ */
+export function mergeCalendarFeeds(ffRaw: unknown, tvRaw: unknown): FfEvent[] {
+  const ff = Array.isArray(ffRaw) ? ffRaw.map(asEvent).filter((e): e is FfEvent => e !== null) : [];
+  const rows = (tvRaw as { result?: unknown } | null)?.result;
+  const tv = Array.isArray(rows) ? rows.map(asTvEvent).filter((e): e is FfEvent => e !== null) : [];
+  return mergeActuals(ff, tv);
+}
+
+async function fetchFfEvents(): Promise<FfEvent[]> {
+  const r = await fetch("/api/ff-calendar?week=this", { cache: "no-store" });
+  if (!r.ok) throw new Error(`calendar ${r.status}`);
+  const raw: unknown = await r.json();
+  if (!Array.isArray(raw)) throw new Error("calendar feed was not a list");
+  return raw.map(asEvent).filter((e): e is FfEvent => e !== null);
+}
+
+async function fetchTvEvents(from: Date, to: Date, force: boolean): Promise<FfEvent[]> {
+  const qs = new URLSearchParams({ from: from.toISOString(), to: to.toISOString() });
+  if (force) qs.set("force", "1");
+  const r = await fetch(`/api/tv-calendar?${qs.toString()}`, { cache: "no-store" });
+  if (!r.ok) throw new Error(`calendar ${r.status}`);
+  const raw: unknown = await r.json();
+  const rows = (raw as { result?: unknown })?.result;
+  if (!Array.isArray(rows)) throw new Error("calendar feed was not a list");
+  return rows.map(asTvEvent).filter((e): e is FfEvent => e !== null);
+}
+
 async function loadWeek(nextEl: HTMLElement | null, force = false): Promise<void> {
   const key = weekKey(weekStart);
   const seq = ++loadSeq;
@@ -290,30 +474,37 @@ async function loadWeek(nextEl: HTMLElement | null, force = false): Promise<void
   error = "";
   render();
 
-  // Only the live week has a Forex Factory feed. Try it first so the view the
-  // user already knows stays identical, then fall back to TradingView.
+  const from = weekStart;
+  const to = addDays(weekStart, 7);
+
+  // Current week: Forex Factory gives the familiar event list, but its feed
+  // omits actual values. TradingView carries the actuals, so fetch both and
+  // merge the released numbers into the Forex Factory rows.
   if (key === weekKey(todayStart)) {
-    try {
-      const r = await fetch("/api/ff-calendar?week=this", { cache: "no-store" });
-      if (r.ok) {
-        const raw: unknown = await r.json();
-        if (Array.isArray(raw) && raw.length > 0) {
-          apply(raw.map(asEvent).filter((e): e is FfEvent => e !== null), "Forex Factory", key, seq, nextEl);
-          return;
-        }
-      }
-    } catch { /* fall through to TradingView */ }
+    const [ff, tv] = await Promise.allSettled([
+      fetchFfEvents(),
+      fetchTvEvents(from, to, force),
+    ]);
+    if (seq !== loadSeq) return;
+    const ffEvents = ff.status === "fulfilled" ? ff.value : [];
+    const tvEvents = tv.status === "fulfilled" ? tv.value : [];
+    if (ffEvents.length > 0) {
+      apply(mergeActuals(ffEvents, tvEvents), "Forex Factory", key, seq, nextEl);
+      return;
+    }
+    if (tvEvents.length > 0) {
+      apply(tvEvents, "TradingView", key, seq, nextEl);
+      return;
+    }
+    loading = false;
+    error = ff.status === "rejected" ? (ff.reason as Error).message.slice(0, 120) : "calendar feed was empty";
+    render();
+    return;
   }
 
   try {
-    const from = weekStart.toISOString();
-    const to = addDays(weekStart, 7).toISOString();
-    const r = await fetch(`/api/tv-calendar?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`, { cache: "no-store" });
-    if (!r.ok) throw new Error(`calendar ${r.status}`);
-    const raw: unknown = await r.json();
-    const rows = (raw as { result?: unknown })?.result;
-    if (!Array.isArray(rows)) throw new Error("calendar feed was not a list");
-    apply(rows.map(asTvEvent).filter((e): e is FfEvent => e !== null), "TradingView", key, seq, nextEl);
+    const list = await fetchTvEvents(from, to, force);
+    apply(list, "TradingView", key, seq, nextEl);
   } catch (err) {
     if (seq !== loadSeq) return;
     loading = false;
@@ -443,23 +634,53 @@ export function initForexFactory(opts: { button: HTMLButtonElement; next?: HTMLE
 
   const foot = document.createElement("div");
   foot.className = "ff-foot";
-  foot.textContent = "‹ / › step a week · « / » step a month · times shown in your local timezone";
+  foot.textContent = "‹ / › step a week · « / » step a month · auto-refresh 60s while open · times shown in your local timezone";
 
   panel.append(head, filters, bodyEl, foot);
   document.body.append(panel);
   panelEl = panel;
 
+  let refreshTimer: number | null = null;
+  const stopAutoRefresh = (): void => {
+    if (refreshTimer !== null) {
+      window.clearInterval(refreshTimer);
+      refreshTimer = null;
+    }
+  };
+  const startAutoRefresh = (): void => {
+    stopAutoRefresh();
+    refreshTimer = window.setInterval(() => {
+      if (document.visibilityState !== "visible") return;
+      if (loading) return;
+      void loadWeek(nextEl, true);
+    }, 60_000);
+  };
+
+  const isCurrentWeek = (): boolean => weekKey(weekStart) === weekKey(todayStart);
+
   const setOpen = (open: boolean): void => {
     panel.classList.toggle("open", open);
     button.classList.toggle("pressed", open);
     button.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) void loadWeek(nextEl); // cache-aware
+    if (open) {
+      // The current week's actuals change all day: bypass the 5-minute cache
+      // on open so the panel never shows a stale pre-release snapshot.
+      void loadWeek(nextEl, isCurrentWeek());
+      startAutoRefresh();
+    } else {
+      stopAutoRefresh();
+    }
   };
 
   close.addEventListener("click", () => setOpen(false));
   button.addEventListener("click", () => setOpen(!panel.classList.contains("open")));
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && panel.classList.contains("open")) setOpen(false);
+  });
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState !== "visible" || !panel.classList.contains("open")) return;
+    if (!isCurrentWeek() || loading) return;
+    void loadWeek(nextEl, true);
   });
   document.addEventListener("pointerdown", (e) => {
     if (!panel.classList.contains("open")) return;

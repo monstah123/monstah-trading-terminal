@@ -37,6 +37,60 @@ export interface IndLevel {
   dashed?: boolean;
 }
 
+/** A rectangular zone (FVG, order block…) spanning time and a price range. */
+export interface IndZone {
+  /** zone start time (ms) — usually the first candle of the pattern */
+  fromT: number;
+  /** zone end time (ms); Infinity = extend to the right edge of the chart */
+  toT: number;
+  top: number;
+  bottom: number;
+  color: string;
+  /** box background (defaults to color) */
+  fill?: string;
+  border?: string;
+  dashed?: boolean;
+  /** fill opacity, default 0.16 */
+  alpha?: number;
+  /** +1 bullish, -1 bearish */
+  dir?: 1 | -1;
+  /** what created the zone (drives alerts / labels) */
+  kind?: "fvg" | "ifvg" | "ob" | "ds" | "session" | "breakout" | "bg";
+  /** true once price has mitigated the zone */
+  filled?: boolean;
+  /** label for the zone (e.g. "FVG", "ORDER BLOCK") */
+  label?: string;
+  /** stable id used to link a zone to a panel-managed event */
+  eventId?: string;
+}
+
+/** A discrete indicator event (for example, a session breakout). */
+export interface IndEvent {
+  /** stable id, stable across recomputes */
+  id: string;
+  /** event timestamp (ms) */
+  time: number;
+  label: string;
+  /** price level that was broken */
+  level: number;
+  /** price reached when the level was broken */
+  breakoutPrice: number;
+  /** +1 high breakout, -1 low breakout */
+  dir: 1 | -1;
+  /** session whose level was broken */
+  sourceSession: string;
+  /** session that broke the level */
+  breakingSession: string;
+}
+
+/** Extra inputs a compute() may use besides the pane's own candles. */
+export interface IndCtx {
+  symbol?: string;
+  timeframe?: string;
+  /** Higher-timeframe candles for MTF overlays; null while loading. */
+  htf?: (tf: string) => readonly Candle[] | null;
+}
+
 export interface IndicatorOutput {
   /** dynamic label reflecting the current parameter values */
   label?: string;
@@ -44,6 +98,10 @@ export interface IndicatorOutput {
   bands?: IndBand[];
   hist?: IndHistogram;
   levels?: IndLevel[];
+  /** price/time boxes drawn behind the candles (FVG, order blocks, …) */
+  zones?: IndZone[];
+  /** discrete events shown in event panels and eligible for alerts */
+  events?: IndEvent[];
   /** fixed vertical range for oscillators (e.g. RSI 0..100) */
   range?: [number, number];
   /** draw a zero line when the scale straddles zero */
@@ -82,14 +140,20 @@ export type IndicatorKind = "overlay" | "oscillator";
 export type IndParamValue = number | string | boolean;
 export type IndParams = Record<string, IndParamValue>;
 
+export interface IndParamOption { value: string; label: string }
+
 export interface IndParamDef {
   key: string;
   label: string;
-  type: "number" | "color" | "boolean";
+  type: "number" | "color" | "boolean" | "select";
   default: IndParamValue;
   min?: number;
   max?: number;
   step?: number;
+  /** choices for type "select" */
+  options?: IndParamOption[];
+  /** the selected value is a timeframe the pane must preload (MTF overlays) */
+  htf?: boolean;
 }
 
 export interface IndicatorDef {
@@ -99,7 +163,7 @@ export interface IndicatorDef {
   category: string;
   kind: IndicatorKind;
   params: IndParamDef[];
-  compute(candles: readonly Candle[], p: IndParams): IndicatorOutput;
+  compute(candles: readonly Candle[], p: IndParams, ctx?: IndCtx): IndicatorOutput;
 }
 
 // ─── palette ─────────────────────────────────────────────────────────
@@ -145,6 +209,27 @@ function pvBool(p: IndParams, key: string, fallback: boolean): boolean {
   const v = p[key];
   return typeof v === "boolean" ? v : fallback;
 }
+/** Build a select parameter (dropdown in the settings panel). */
+function selectParam(
+  key: string,
+  label: string,
+  value: string,
+  options: IndParamOption[],
+  htf = false,
+): IndParamDef {
+  return { key, label, type: "select", default: value, options, htf };
+}
+
+/** Timeframes offered by MTF (higher-timeframe overlay) params. */
+export const TIMEFRAME_OPTIONS: IndParamOption[] = [
+  { value: "off", label: "Chart timeframe" },
+  { value: "5m", label: "5 minutes" },
+  { value: "15m", label: "15 minutes" },
+  { value: "1h", label: "1 hour" },
+  { value: "4h", label: "4 hours" },
+  { value: "1D", label: "1 day" },
+];
+
 /** Merge saved overrides onto an indicator's declared defaults. */
 export function defaultParams(def: IndicatorDef): IndParams {
   const out: IndParams = {};
@@ -1621,7 +1706,567 @@ const OSCILLATORS: IndicatorDef[] = [
       return { plots: [{ key: "coppock", label: "Coppock", color: pvStr(p, "color", C.lime), values: out }], zero: true, label };
     },
   },
+  // ── Fair Value Gap (3-candle imbalance) + Order Blocks ──────────────
+  {
+    id: "fvg",
+    name: "Fair Value Gap (FVG)",
+    short: "FVG",
+    category: "Smart Money",
+    kind: "overlay",
+    params: [
+      selectParam("mtf", "Timeframe", "off", TIMEFRAME_OPTIONS, true),
+      numParam("length", "Box length (bars)", 10, 1, 1000),
+      numParam("maxBars", "Max bars back", 500, 50, 5000, 50),
+      boolParam("closeFill", "Fill on candle close (off = wick touch)", true),
+      boolParam("deleteFilled", "Delete filled boxes", true),
+      boolParam("waitClose", "Wait for candle close", true),
+      boolParam("extendRight", "Extend unfilled boxes to the right", false),
+      boolParam("showIFVG", "Show inversion FVGs (iFVG)", false),
+      boolParam("onlyIFVG", "Show ONLY inversion FVGs (iFVG)", false),
+      numParam("maxAge", "Hide boxes older than (bars, 0 = off)", 0, 0, 5000, 10),
+      boolParam("alerts", "Alerts: new gap / price enters gap", true),
+      colorParam("bullColor", "Bullish border color", C.teal),
+      colorParam("bearColor", "Bearish border color", C.red),
+      colorParam("bullFill", "Bullish background", C.teal),
+      colorParam("bearFill", "Bearish background", C.red),
+      numParam("fillOpacity", "Background opacity (%)", 16, 0, 100, 1),
+    ],
+    compute: (candles, p, ctx) => {
+      const mtf = pvStr(p, "mtf", "off");
+      const src = resolveZoneSource(candles, mtf, ctx);
+      const length = Math.round(pvNum(p, "length", 10));
+      const label = `FVG ${mtf === "off" ? "" : mtf + " "}${length}`;
+      if (!src) return { plots: [], zones: [], label: `${label} · loading…` };
+      const showIFVG = pvBool(p, "showIFVG", false);
+      const onlyIFVG = pvBool(p, "onlyIFVG", false);
+      const opts = zoneOpts(p, 10);
+      const zones = fvgZones(src, {
+        ...opts,
+        waitClose: pvBool(p, "waitClose", true),
+        showIFVG: showIFVG || onlyIFVG,
+        onlyIFVG,
+      });
+      return {
+        plots: [],
+        zones: zones.slice(-160),
+        label: `${label} · ${zones.length}${opts.deleteFilled ? " · del" : ""}${showIFVG || onlyIFVG ? " · iFVG" : ""}`,
+      };
+    },
+  },
+  {
+    id: "orderblock",
+    name: "Order Blocks (OB)",
+    short: "Order Blocks",
+    category: "Smart Money",
+    kind: "overlay",
+    params: [
+      selectParam("mtf", "Timeframe", "off", TIMEFRAME_OPTIONS, true),
+      selectParam("style", "Draw", "ob", [
+        { value: "ob", label: "Order blocks" },
+        { value: "ds", label: "Demand / Supply zones" },
+        { value: "both", label: "Both" },
+      ]),
+      numParam("swing", "Swing strength (bars)", 5, 2, 100),
+      numParam("maxBars", "Max bars back", 500, 50, 5000, 50),
+      numParam("length", "Box length (bars)", 10, 1, 1000),
+      boolParam("closeFill", "Mitigate on candle close (off = wick touch)", true),
+      boolParam("deleteFilled", "Delete mitigated boxes", true),
+      boolParam("extendRight", "Extend unmitigated boxes to the right", true),
+      numParam("maxAge", "Hide boxes older than (bars, 0 = off)", 0, 0, 5000, 10),
+      boolParam("alerts", "Alerts: new block / price enters block", true),
+      colorParam("bullColor", "Bullish border color", C.blue),
+      colorParam("bearColor", "Bearish border color", C.orange),
+      colorParam("bullFill", "Bullish background", C.blue),
+      colorParam("bearFill", "Bearish background", C.orange),
+      numParam("fillOpacity", "Background opacity (%)", 16, 0, 100, 1),
+    ],
+    compute: (candles, p, ctx) => {
+      const mtf = pvStr(p, "mtf", "off");
+      const src = resolveZoneSource(candles, mtf, ctx);
+      const swing = Math.max(2, Math.round(pvNum(p, "swing", 5)));
+      const styleRaw = pvStr(p, "style", "ob");
+      const style: "ob" | "ds" | "both" = styleRaw === "ds" ? "ds" : styleRaw === "both" ? "both" : "ob";
+      const label = `${style === "ds" ? "D/S" : style === "both" ? "OB+D/S" : "OB"} ${mtf === "off" ? "" : mtf + " "}${swing}`;
+      if (!src) return { plots: [], zones: [], label: `${label} · loading…` };
+      const opts = zoneOpts(p, 10);
+      const zones = orderBlockZones(src, { ...opts, swing, style });
+      return {
+        plots: [],
+        zones: zones.slice(-120),
+        label: `${label} · ${zones.length}${opts.deleteFilled ? " · del" : ""}`,
+      };
+    },
+  },
+  // ─── Session Breakouts (Asian / London / NY) ──────────────────────────
+  {
+    id: "sessionbreakout",
+    name: "Session Breakouts",
+    short: "Sess Breakout",
+    category: "Smart Money",
+    kind: "overlay",
+    params: [
+      selectParam("mtf", "Timeframe", "off", TIMEFRAME_OPTIONS, true),
+      boolParam("showAsian", "Show Asian session", true),
+      boolParam("showLondon", "Show London session", true),
+      boolParam("showNY", "Show NY session", true),
+      numParam("asianStart", "Asian open (UTC hour)", 0, 0, 23),
+      numParam("asianEnd", "Asian close (UTC hour)", 8, 0, 23),
+      numParam("londonStart", "London open (UTC hour)", 8, 0, 23),
+      numParam("londonEnd", "London close (UTC hour)", 16, 0, 23),
+      numParam("nyStart", "NY open (UTC hour)", 13, 0, 23),
+      numParam("nyEnd", "NY close (UTC hour)", 21, 0, 23),
+      boolParam("onlyBreakouts", "Only show breakouts (hide session levels)", true),
+      boolParam("showBackgrounds", "Show session backgrounds", true),
+      boolParam("showDaily", "Daily high/low (previous day)", true),
+      numParam("lookback", "Lookback days", 30, 1, 90),
+      colorParam("asianColor", "Asian session color", C.purple),
+      colorParam("londonColor", "London session color", C.blue),
+      colorParam("nyColor", "NY session color", C.orange),
+      colorParam("breakoutColor", "Breakout highlight", C.red),
+      numParam("fillOpacity", "Session range opacity (%)", 12, 0, 100, 1),
+      numParam("bgOpacity", "Session background opacity (%)", 6, 0, 100, 1),
+      boolParam("alerts", "Alerts on breakout", true),
+      boolParam("sound", "Play sound on breakout", true),
+    ],
+    compute: (candles, p, ctx) => {
+      const mtf = pvStr(p, "mtf", "off");
+      const src = resolveZoneSource(candles, mtf, ctx);
+      if (!src) return { plots: [], zones: [], label: "Session Breakout · loading…" };
+
+      const showAsian = pvBool(p, "showAsian", true);
+      const showLondon = pvBool(p, "showLondon", true);
+      const showNY = pvBool(p, "showNY", true);
+      const onlyBreakouts = pvBool(p, "onlyBreakouts", true);
+      const showBackgrounds = pvBool(p, "showBackgrounds", true);
+      const showDaily = pvBool(p, "showDaily", true);
+      const lookbackDays = Math.round(pvNum(p, "lookback", 30));
+      const asianColor = pvStr(p, "asianColor", C.purple);
+      const londonColor = pvStr(p, "londonColor", C.blue);
+      const nyColor = pvStr(p, "nyColor", C.orange);
+      const breakoutColor = pvStr(p, "breakoutColor", C.red);
+      const fillOpacity = pvNum(p, "fillOpacity", 12) / 100;
+      const bgOpacity = pvNum(p, "bgOpacity", 6) / 100;
+
+      // Session definitions (UTC hours)
+      const sessions = [
+        { id: "asian", name: "Asian", color: asianColor, start: pvNum(p, "asianStart", 0), end: pvNum(p, "asianEnd", 8), enabled: showAsian },
+        { id: "london", name: "London", color: londonColor, start: pvNum(p, "londonStart", 8), end: pvNum(p, "londonEnd", 16), enabled: showLondon },
+        { id: "ny", name: "NY", color: nyColor, start: pvNum(p, "nyStart", 13), end: pvNum(p, "nyEnd", 21), enabled: showNY },
+      ].filter(s => s.enabled);
+
+      const step = src.length >= 2 ? src[1].t - src[0].t : 60_000;
+      const zones: IndZone[] = [];
+      const events: IndEvent[] = [];
+
+      // Group candles by date (UTC)
+      const byDate = new Map<number, Candle[]>();
+      for (const c of src) {
+        const d = new Date(c.t);
+        const dateKey = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate());
+        if (!byDate.has(dateKey)) byDate.set(dateKey, []);
+        byDate.get(dateKey)!.push(c);
+      }
+
+      // Process each day
+      const sortedDates = Array.from(byDate.keys()).sort((a, b) => a - b);
+      const maxDates = Math.min(lookbackDays, sortedDates.length);
+      const recentDates = sortedDates.slice(-maxDates);
+
+      for (const dateKey of recentDates) {
+        const dayCandles = byDate.get(dateKey)!;
+        if (dayCandles.length === 0) continue;
+
+        // Calculate session high/low for this day
+        const sessionData = new Map<string, { id: string; high: number; low: number; fromT: number; toT: number; candles: Candle[]; name: string }>();
+
+        for (const s of sessions) {
+          const sCandles = dayCandles.filter(c => {
+            const h = new Date(c.t).getUTCHours();
+            return h >= s.start && h < s.end;
+          });
+          if (sCandles.length === 0) continue;
+
+          const high = Math.max(...sCandles.map(c => c.h));
+          const low = Math.min(...sCandles.map(c => c.l));
+          const fromT = sCandles[0].t;
+          const toT = sCandles[sCandles.length - 1].t + step;
+
+          sessionData.set(s.id, { id: s.id, high, low, fromT, toT, candles: sCandles, name: s.name });
+
+          // Draw session range (if not onlyBreakouts)
+          if (!onlyBreakouts) {
+            zones.push({
+              fromT, toT, top: high, bottom: low,
+              color: s.color, fill: s.color, alpha: fillOpacity,
+              kind: "ds", label: s.name, dashed: true,
+            });
+          }
+
+          // Full-height session background band (TradingView style)
+          if (showBackgrounds) {
+            zones.push({
+              fromT, toT,
+              top: Infinity,     // will be clamped to chart top in draw
+              bottom: -Infinity, // will be clamped to chart bottom in draw
+              color: s.color, fill: s.color,
+              alpha: bgOpacity,
+              kind: "bg", label: s.name, dashed: false,
+            });
+          }
+        }
+
+        // Detect breakouts: later session breaks earlier session's high/low
+        const sessionOrder = ["asian", "london", "ny"];
+        for (let i = 0; i < sessionOrder.length - 1; i++) {
+          const early = sessionData.get(sessionOrder[i]);
+          if (!early) continue;
+
+          for (let j = i + 1; j < sessionOrder.length; j++) {
+            const late = sessionData.get(sessionOrder[j]);
+            if (!late) continue;
+
+            // Late session breaks early session HIGH
+            const highCross = late.candles.find(c => c.h > early.high);
+            if (highCross) {
+              const evId = `${dateKey}-${early.id}-high-taken-out-by-${late.id}`;
+              zones.push({
+                fromT: highCross.t,
+                toT: late.toT,
+                top: early.high + (early.high - early.low) * 0.02,
+                bottom: early.high - (early.high - early.low) * 0.02,
+                color: breakoutColor, fill: breakoutColor, alpha: 0.25,
+                kind: "ob", label: `${early.name} High Taken Out by ${late.name}`,
+                dir: 1,
+                eventId: evId,
+              });
+              events.push({
+                id: evId,
+                time: highCross.t,
+                label: `${early.name} High Taken Out`,
+                level: early.high,
+                breakoutPrice: highCross.h,
+                dir: 1,
+                sourceSession: early.name,
+                breakingSession: late.name,
+              });
+            }
+
+            // Late session breaks early session LOW
+            const lowCross = late.candles.find(c => c.l < early.low);
+            if (lowCross) {
+              const evId = `${dateKey}-${early.id}-low-taken-out-by-${late.id}`;
+              zones.push({
+                fromT: lowCross.t,
+                toT: late.toT,
+                top: early.low + (early.high - early.low) * 0.02,
+                bottom: early.low - (early.high - early.low) * 0.02,
+                color: breakoutColor, fill: breakoutColor, alpha: 0.25,
+                kind: "ob", label: `${early.name} Low Taken Out by ${late.name}`,
+                dir: -1,
+                eventId: evId,
+              });
+              events.push({
+                id: evId,
+                time: lowCross.t,
+                label: `${early.name} Low Taken Out`,
+                level: early.low,
+                breakoutPrice: lowCross.l,
+                dir: -1,
+                sourceSession: early.name,
+                breakingSession: late.name,
+              });
+            }
+          }
+        }
+
+        // Previous-day high/low taken out by today's price (PDH / PDL)
+        if (showDaily) {
+          const dayIdx = sortedDates.indexOf(dateKey);
+          const prevCandles = dayIdx > 0 ? byDate.get(sortedDates[dayIdx - 1]) : undefined;
+          if (prevCandles?.length) {
+            const pdh = Math.max(...prevCandles.map(c => c.h));
+            const pdl = Math.min(...prevCandles.map(c => c.l));
+            const pad = (pdh - pdl) * 0.02;
+            const breakerAt = (t: number): string | null => {
+              // one candle per day can't be attributed to an intraday session
+              if (step >= 20 * 3600_000) return null;
+              const h = new Date(t).getUTCHours();
+              return sessions.find(s => h >= s.start && h < s.end)?.name ?? null;
+            };
+            const dayEndT = dayCandles[dayCandles.length - 1].t + step;
+
+            const pdhCross = dayCandles.find(c => c.h > pdh);
+            if (pdhCross) {
+              const breaker = breakerAt(pdhCross.t);
+              const evId = `${dateKey}-daily-high-taken-out`;
+              zones.push({
+                fromT: pdhCross.t,
+                toT: dayEndT,
+                top: pdh + pad,
+                bottom: pdh - pad,
+                color: breakoutColor, fill: breakoutColor, alpha: 0.25,
+                kind: "ob",
+                label: breaker ? `Daily High Taken Out by ${breaker}` : "Daily High Taken Out",
+                dir: 1,
+                eventId: evId,
+              });
+              events.push({
+                id: evId,
+                time: pdhCross.t,
+                label: "Daily High Taken Out",
+                level: pdh,
+                breakoutPrice: pdhCross.h,
+                dir: 1,
+                sourceSession: "Daily",
+                breakingSession: breaker ?? "Market",
+              });
+            }
+
+            const pdlCross = dayCandles.find(c => c.l < pdl);
+            if (pdlCross) {
+              const breaker = breakerAt(pdlCross.t);
+              const evId = `${dateKey}-daily-low-taken-out`;
+              zones.push({
+                fromT: pdlCross.t,
+                toT: dayEndT,
+                top: pdl + pad,
+                bottom: pdl - pad,
+                color: breakoutColor, fill: breakoutColor, alpha: 0.25,
+                kind: "ob",
+                label: breaker ? `Daily Low Taken Out by ${breaker}` : "Daily Low Taken Out",
+                dir: -1,
+                eventId: evId,
+              });
+              events.push({
+                id: evId,
+                time: pdlCross.t,
+                label: "Daily Low Taken Out",
+                level: pdl,
+                breakoutPrice: pdlCross.l,
+                dir: -1,
+                sourceSession: "Daily",
+                breakingSession: breaker ?? "Market",
+              });
+            }
+          }
+        }
+      }
+
+      const label = `Sess Breakout ${mtf === "off" ? "" : mtf + " "}${lookbackDays}d`;
+      return { plots: [], zones: zones.slice(-200), events: events, label: `${label} · ${zones.length}` };
+    },
+  },
 ];
+
+// ─── zone overlay helpers (FVG / order blocks) ───────────────────────
+interface ZoneOpts {
+  length: number;
+  maxBars: number;
+  closeFill: boolean;
+  deleteFilled: boolean;
+  extendRight: boolean;
+  maxAge: number;
+  bullColor: string;
+  bearColor: string;
+  bullFill: string;
+  bearFill: string;
+  fillOpacity: number;
+}
+
+function zoneOpts(p: IndParams, defLength: number): ZoneOpts {
+  const bullColor = pvStr(p, "bullColor", C.teal);
+  const bearColor = pvStr(p, "bearColor", C.red);
+  const pct = Math.max(0, Math.min(100, pvNum(p, "fillOpacity", 16)));
+  return {
+    length: Math.max(1, Math.round(pvNum(p, "length", defLength))),
+    maxBars: Math.max(10, Math.round(pvNum(p, "maxBars", 500))),
+    closeFill: pvBool(p, "closeFill", true),
+    deleteFilled: pvBool(p, "deleteFilled", true),
+    extendRight: pvBool(p, "extendRight", false),
+    maxAge: Math.max(0, Math.round(pvNum(p, "maxAge", 0))),
+    bullColor,
+    bearColor,
+    bullFill: pvStr(p, "bullFill", bullColor),
+    bearFill: pvStr(p, "bearFill", bearColor),
+    fillOpacity: pct / 100,
+  };
+}
+
+/** Median bar duration of a series (handles weekend gaps in daily data). */
+function barMs(series: readonly Candle[]): number {
+  const n = series.length;
+  if (n < 2) return 60_000;
+  const diffs: number[] = [];
+  for (let i = Math.max(1, n - 50); i < n; i++) {
+    const d = series[i].t - series[i - 1].t;
+    if (d > 0) diffs.push(d);
+  }
+  if (!diffs.length) return 60_000;
+  diffs.sort((a, b) => a - b);
+  return diffs[Math.floor(diffs.length / 2)];
+}
+
+/** Chart candles, or the requested higher-timeframe candles (null while loading). */
+function resolveZoneSource(
+  candles: readonly Candle[],
+  mtf: string,
+  ctx?: IndCtx,
+): readonly Candle[] | null {
+  if (!mtf || mtf === "off") return candles;
+  const htf = ctx?.htf?.(mtf);
+  return htf && htf.length >= 3 ? htf : null;
+}
+
+interface FvgOpts extends ZoneOpts {
+  waitClose: boolean;
+  showIFVG: boolean;
+  onlyIFVG: boolean;
+}
+
+function fvgZones(series: readonly Candle[], o: FvgOpts): IndZone[] {
+  const zones: IndZone[] = [];
+  const last = series.length - 1;
+  if (last < 2) return zones;
+  const step = barMs(series);
+  const first = Math.max(2, last - o.maxBars + 1);
+  const lastT = series[last].t;
+  for (let i = first; i <= last; i++) {
+    if (o.waitClose && i === last) break;
+    const c1 = series[i - 2];
+    const c3 = series[i];
+    const bull = c3.l > c1.h;   // gap between candle 1 high and candle 3 low
+    const bear = c3.h < c1.l;   // gap between candle 1 low and candle 3 high
+    if (!bull && !bear) continue;
+    const top = bull ? c3.l : c1.l;
+    const bottom = bull ? c1.h : c3.h;
+    if (!(top > bottom)) continue;
+    let filledClose = -1;
+    let filledWick = -1;
+    for (let j = i + 1; j <= last; j++) {
+      const c = series[j];
+      if (filledClose < 0 && (bull ? c.c < bottom : c.c > top)) filledClose = j;
+      if (filledWick < 0 && (bull ? c.l <= bottom : c.h >= top)) filledWick = j;
+      if (filledClose >= 0 && filledWick >= 0) break;
+    }
+    const filled = o.closeFill ? filledClose : filledWick;
+    // a zone closed through flips polarity: bull FVG -> bear iFVG and back
+    const flipped = o.showIFVG && filledClose >= 0;
+    if (!flipped && filled >= 0 && o.deleteFilled) continue;
+    if (o.onlyIFVG && !flipped) continue;
+    const fromT = series[i].t;
+    const toT = flipped
+      ? (o.extendRight ? Infinity : fromT + o.length * step)
+      : filled >= 0
+        ? series[filled].t + step
+        : (o.extendRight ? Infinity : fromT + o.length * step);
+    if (o.maxAge > 0 && toT < lastT - o.maxAge * step) continue;
+    const color = flipped
+      ? (bull ? o.bearColor : o.bullColor)
+      : (bull ? o.bullColor : o.bearColor);
+    zones.push({
+      fromT,
+      toT,
+      top,
+      bottom,
+      color,
+      fill: flipped
+        ? (bull ? o.bearFill : o.bullFill)
+        : (bull ? o.bullFill : o.bearFill),
+      border: color,
+      dashed: flipped,
+      // unfilled gaps are the tradeable ones: keep them bright, fade filled
+      alpha: o.fillOpacity * (flipped ? 0.6 : (filled >= 0 ? 0.45 : 1)),
+      dir: bull ? 1 : -1,
+      kind: flipped ? "ifvg" : "fvg",
+      filled: filled >= 0 && !flipped,
+      label: flipped ? "iFVG" : "FVG",
+    });
+  }
+  return zones;
+}
+
+interface ObOpts extends ZoneOpts {
+  swing: number;
+  /** "ob" = order blocks, "ds" = demand/supply zones, "both" */
+  style: "ob" | "ds" | "both";
+}
+
+/** Order blocks / demand-supply zones: the base before a displacement that
+ *  closes beyond the swing high/low. Mitigated when price closes through. */
+function orderBlockZones(series: readonly Candle[], o: ObOpts): IndZone[] {
+  const zones: IndZone[] = [];
+  const last = series.length - 1;
+  const step = barMs(series);
+  const first = Math.max(o.swing + 1, last - o.maxBars + 1);
+  const lastT = series[last].t;
+  const used = new Set<number>();
+  const wantOb = o.style !== "ds";
+  const wantDs = o.style !== "ob";
+
+  for (let i = first; i <= last; i++) {
+    const c = series[i];
+    let hh = -Infinity;
+    let ll = Infinity;
+    for (let k = i - o.swing; k < i; k++) {
+      hh = Math.max(hh, series[k].h);
+      ll = Math.min(ll, series[k].l);
+    }
+    const bull = c.c > hh;
+    const bear = c.c < ll;
+    if (!bull && !bear) continue;
+
+    // order block = the last opposing candle before the displacement
+    let j = -1;
+    for (let k = i - 1; k >= Math.max(0, i - o.swing); k--) {
+      const kc = series[k];
+      if (bull ? kc.c < kc.o : kc.c > kc.o) { j = k; break; }
+    }
+
+    const push = (top: number, bottom: number, fromT: number, kind: "ob" | "ds"): void => {
+      if (!(top > bottom)) return;
+      let filled = -1;
+      for (let k = i + 1; k <= last; k++) {
+        const kc = series[k];
+        const hit = bull
+          ? (o.closeFill ? kc.c < bottom : kc.l <= bottom)
+          : (o.closeFill ? kc.c > top : kc.h >= top);
+        if (hit) { filled = k; break; }
+      }
+      if (filled >= 0 && o.deleteFilled) return;
+      const toT = filled >= 0
+        ? series[filled].t + step
+        : (o.extendRight ? Infinity : fromT + o.length * step);
+      if (o.maxAge > 0 && toT < lastT - o.maxAge * step) return;
+      zones.push({
+        fromT,
+        toT,
+        top,
+        bottom,
+        color: bull ? o.bullColor : o.bearColor,
+        fill: bull ? o.bullFill : o.bearFill,
+        border: bull ? o.bullColor : o.bearColor,
+        // demand/supply = the wider base range; dashed so it reads apart from an OB
+        dashed: kind === "ds",
+        alpha: o.fillOpacity * (filled >= 0 ? 0.45 : 1),
+        dir: bull ? 1 : -1,
+        kind,
+        filled: filled >= 0,
+        label: kind === "ob" ? (bull ? "BULLISH ORDER BLOCK" : "BEARISH ORDER BLOCK") : (bull ? "DEMAND" : "SUPPLY"),
+      });
+    };
+
+    if (wantOb && j >= 0 && !used.has(j)) {
+      used.add(j);
+      push(series[j].h, series[j].l, series[j].t, "ob");
+    }
+    if (wantDs && !used.has(-i - 1)) {
+      // demand/supply = the whole base range that price left behind
+      used.add(-i - 1);
+      push(hh, ll, series[Math.max(0, i - o.swing)].t, "ds");
+    }
+  }
+  return zones;
+}
 
 // ═════════════════════════════════════════════════════════════════════
 // REGISTRY

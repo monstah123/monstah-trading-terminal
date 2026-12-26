@@ -9,6 +9,7 @@ import { PALETTE, CLICK_COUNT, SHAPES_EVENT } from "./drawtools.js";
 import type { ToolId } from "./drawtools.js";
 import { initWatchlist } from "./watchlist.js";
 import { initAlertsPanel } from "./alerts.js";
+import { initIbOrders } from "./iborder.js";
 import { initForexFactory } from "./forexfactory.js";
 import { initTheme, setTheme, themeId, THEMES } from "./theme.js";
 import type { PaneKind, Timeframe } from "./types.js";
@@ -122,6 +123,16 @@ function makeDropdown(toggleLabel: string, title: string, buildPanel: (panel: HT
     const open = wrap.classList.toggle("open");
     toggle.setAttribute("aria-expanded", open ? "true" : "false");
     closeOtherDropdowns(open ? wrap : null);
+    if (open) {
+      // keep the panel inside the viewport (controls near the right edge used to clip it)
+      panel.style.left = "";
+      const margin = 8;
+      const t = toggle.getBoundingClientRect();
+      const w = wrap.getBoundingClientRect();
+      const p = panel.getBoundingClientRect();
+      const left = Math.max(margin, Math.min(t.left, window.innerWidth - margin - p.width));
+      panel.style.left = `${Math.round(left - w.left)}px`;
+    }
   });
   wrap.append(toggle, panel);
   buildPanel(panel);
@@ -317,7 +328,16 @@ initTheme();
     }
   });
   themeDD.addEventListener("click", () => markThemeChoice(), true);
-  layoutRow.append(themeDD, matrixBtn);
+  // Moved out of the cramped top-right layout cluster into the tools row (after
+  // Import) so the theme menu has room to open and never clips at the edge.
+  const auxTools = document.querySelector<HTMLElement>("header.topbar .tools-group .aux-group");
+  if (auxTools) {
+    themeDD.classList.add("theme-dd");
+    auxTools.append(themeDD);
+  } else {
+    layoutRow.append(themeDD);
+  }
+  layoutRow.append(matrixBtn);
   markThemeChoice();
 }
 
@@ -857,6 +877,7 @@ const TOOL_DEFS: { id: ToolId; svg: string; title: string }[] = [
   { id: "trend", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="20" x2="20" y2="4"/><circle cx="4" cy="20" r="1.5" fill="currentColor" stroke="none"/><circle cx="20" cy="4" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "trend line" },
   { id: "ray", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="20" x2="20" y2="4"/><polyline points="12 4 20 4 20 12"/></svg>`, title: "ray (extends right)" },
   { id: "hline", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="12" x2="21" y2="12"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "horizontal line" },
+  { id: "path", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 18 9 9l5 4 6-8"/><circle cx="4" cy="18" r="1.5" fill="currentColor" stroke="none"/><circle cx="9" cy="9" r="1.5" fill="currentColor" stroke="none"/><circle cx="14" cy="13" r="1.5" fill="currentColor" stroke="none"/><circle cx="20" cy="5" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "path — add multiple draggable points" }, 
   { id: "hray", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="12" x2="21" y2="12"/><circle cx="4.5" cy="12" r="1.6" fill="currentColor" stroke="none"/></svg>`, title: "horizontal ray (extends right)" },
   { id: "vline", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="3" x2="12" y2="21"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>`, title: "vertical line" },
   { id: "measure", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="4" y2="17"/><line x1="20" y1="7" x2="20" y2="17"/><line x1="4" y1="12" x2="20" y2="12"/><polyline points="7 9 4 12 7 15"/><polyline points="17 9 20 12 17 15"/></svg>`, title: "measure move (%Δ)" },
@@ -868,7 +889,7 @@ const TOOL_DEFS: { id: ToolId; svg: string; title: string }[] = [
   { id: "channel", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="3" y1="17" x2="14" y2="4"/><line x1="10" y1="20" x2="21" y2="7"/></svg>`, title: "parallel channel (3 clicks)" },
   { id: "pitchfork", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="12" x2="20" y2="4"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="12" x2="20" y2="20"/></svg>`, title: "andrews pitchfork (3 clicks)" },
   { id: "volprofile", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="4" x2="4" y2="20"/><line x1="4" y1="6.5" x2="12" y2="6.5"/><line x1="4" y1="10" x2="19" y2="10"/><line x1="4" y1="14" x2="10" y2="14"/><line x1="4" y1="17.5" x2="16" y2="17.5"/></svg>`, title: "fixed range volume profile (click twice)" },
-  { id: "position", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1.5"/><line x1="9" y1="6" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="18"/></svg>`, title: "long/short position tool (3 clicks)" },
+  { id: "position", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="6" width="16" height="12" rx="1.5"/><line x1="9" y1="6" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="18"/></svg>`, title: "Long/Short R:R — 3 clicks: entry, stop loss, take profit. On USD FX pairs and US stocks the Execute BUY/SELL on IBKR button opens automatically." },
   { id: "brush", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 20l4-1 11-11-3-3L5 16l-1 4z"/><line x1="13" y1="8" x2="16" y2="11"/></svg>`, title: "brush — freehand (drag)" },
   { id: "alert", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg>`, title: "price alert — click a level" },
   { id: "text", svg: `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 7 5 4.5 19 4.5 19 7"/><line x1="12" y1="4.5" x2="12" y2="19.5"/><line x1="9" y1="19.5" x2="15" y2="19.5"/></svg>`, title: "text label" },
@@ -912,9 +933,11 @@ function applyTool(tool: ToolId): void {
   else if (tool === "eraser") setStatus("Eraser — click any drawing or price-alert line to delete it.");
   else if (tool === "alert") setStatus("🔔 Alert — click a price level; you'll get a sound + browser notification when price crosses it.");
   else if (tool === "brush") setStatus("Brush — press and drag on the chart to draw freehand.");
+  else if (tool === "path") setStatus("Path — click points to add them. Double-click, Enter, or right-click to finish.");
   else if (tool === "hray") setStatus("Horizontal ray — click a price level; it extends right from that point.");
   else if (tool === "ellipse") setStatus("Ellipse — click two opposite corners. Right-click or Esc cancels.");
   else if (tool === "circle") setStatus("Circle — click the center, then a point on the edge. Right-click or Esc cancels.");
+  else if (tool === "position") setStatus("Long/Short R:R — click Entry, then Stop loss, then Take profit. The Execute BUY/SELL on IBKR button opens automatically on USD FX pairs and US stocks.");
   else if (clicks >= 2) setStatus(`${tool} — click the chart ${clicks} times. Right-click or Esc cancels.`);
   else if (tool === "text") setStatus("Text — click the chart, then type the label.");
   else setStatus(`${tool} — click once on the chart.`);
@@ -1313,6 +1336,7 @@ const watchlist = initWatchlist({
 // ─── price alerts panel ───────────────────────────────────────────────
 const alertsBtn = document.getElementById("alertsBtn") as HTMLButtonElement;
 initAlertsPanel({ button: alertsBtn, onNotice: (msg) => setStatus(msg) });
+initIbOrders();
 
 const ffBtn = document.getElementById("ffBtn") as HTMLButtonElement | null;
 if (ffBtn) {

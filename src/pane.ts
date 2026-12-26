@@ -8,17 +8,32 @@
 import type { Candle, PaneKind, Timeframe } from "./types.js";
 import { MAX_BARS, YAHOO_POLL_MS } from "./constants.js";
 import { INDICATOR_DEFS, INDICATOR_CATEGORIES, indicatorById, DEFAULT_INDICATORS, defaultParams } from "./indicatorlib.js";
-import type { IndicatorDef, IndicatorOutput, IndParams, IndParamValue, Series } from "./indicatorlib.js";
-import { loadHistory, loadYahooRefresh, loadIbCandles, loadIbHistory, isBinanceSymbol, openBinanceKlineStream, normalizeCandles } from "./feed.js";
+import type { IndicatorDef, IndicatorOutput, IndParams, IndParamValue, IndZone, IndEvent, Series } from "./indicatorlib.js";
+import { loadHistory, loadYahooRefresh, loadIbCandles, loadIbHistory, loadIbDeepHistory, isBinanceSymbol, openBinanceKlineStream, normalizeCandles } from "./feed.js";
+import {
+  replaySupported, clampReplaySettings, createReplayState, openReplayTrade, closeReplayTrade,
+  advanceReplay, rewindReplay, replayStats, markReplayActive, unmarkReplayActive,
+  fmtReplayPrice, fmtReplayUsd, DEFAULT_REPLAY_SETTINGS,
+} from "./replay.js";
+import type { ReplayState, ReplaySettings } from "./replay.js";
 import { listShapes, saveShapes, hitTest, drawShape, newShapeId, CLICK_COUNT, DRAG_TOOLS, SHAPES_EVENT, fibConfig, fmtRatio, FIB_COLORS } from "./drawtools.js";
-import { palette, matrixPalette, isMatrixSymbol, setMatrixSymbol } from "./theme.js";
+import {
+  palette, matrixPalette, isMatrixSymbol, setMatrixSymbol,
+  candleColorOverride, setCandleColorOverride, withCandleOverride, CANDLE_COLORS_EVENT,
+  type CandleColorOverride,
+} from "./theme.js";
 import type { Shape, ToolId, Anchor, DrawCtx } from "./drawtools.js";
-import { listAlerts, addAlert, removeAlert, checkPrice, ensureNotificationPermission } from "./alerts.js";
+import { listAlerts, addAlert, removeAlert, checkPrice, ensureNotificationPermission, notifyEvent, toast } from "./alerts.js";
 import type { PriceAlert } from "./alerts.js";
 import {
   TZ_EVENT, formatDate as formatChartDate, formatTime as formatChartTime,
   offsetLong, offsetShort, openTimezoneMenu, prefLabel,
 } from "./timezone.js";
+import {
+  IB_ORDERS_EVENT, openIbOrderModal, openIbSimpleOrderModal, getIbOrdersSnapshot, refreshIbOrders,
+  cancelIbOrders, flattenIbSymbol, ibWorkingStatus, fxPairParts, ibExecSymbol, fmtIbPrice, fmtIbUnits, fmtIbQty,
+  IB_EXEC_UNSUPPORTED_MSG,
+} from "./iborder.js";
 
 export interface PaneCallbacks {
   onStatus: (msg: string) => void;
@@ -45,6 +60,21 @@ const FONT_DIM = "10px -apple-system, 'Segoe UI', Roboto, sans-serif";
 const TF_MS: Record<string, number> = {
   "1m": 60_000, "5m": 300_000, "15m": 900_000, "30m": 1_800_000, "1h": 3_600_000, "4h": 14_400_000,
 };
+const REPLAY_SETTINGS_KEY = "multi-chart:replay-settings";
+const REPLAY_SPEED_KEY = "multi-chart:replay-speed";
+// playback presets: milliseconds per revealed candle, slowest first
+const REPLAY_SPEEDS: { ms: number; label: string }[] = [
+  { ms: 10000, label: "10s / bar" },
+  { ms: 5000, label: "5s / bar" },
+  { ms: 3000, label: "3s / bar" },
+  { ms: 2000, label: "2s / bar" },
+  { ms: 1000, label: "1s / bar" },
+  { ms: 500, label: "0.5s / bar" },
+  { ms: 250, label: "0.25s / bar" },
+  { ms: 100, label: "0.1s / bar" },
+  { ms: 40, label: "0.04s / bar" },
+];
+const REPLAY_SPEED_DEFAULT = 250;
 
 // Favorites are global to the workspace (not per symbol/pane).
 const FAV_KEY = "multi-chart:ind-favorites";
@@ -73,6 +103,10 @@ export class ChartPane {
   timeframe: Timeframe;
   /** render this pane with the neon-green Matrix palette (same native data) */
   matrixMode = false;
+  /** optional persisted candle color override for this symbol (theme untouched) */
+  private candleColors: CandleColorOverride | null = null;
+  private candleColorBtn: HTMLButtonElement | null = null;
+  private candleColorPanel: HTMLElement | null = null;
 
   wrap!: HTMLElement;
   headerEl!: HTMLElement;
@@ -83,17 +117,30 @@ export class ChartPane {
   private expandBtn!: HTMLButtonElement;
   private matrixBtn!: HTMLButtonElement;
   private wlBtn!: HTMLButtonElement;
+  private tradeBtn!: HTMLButtonElement;
   private symbolEl!: HTMLElement;
   private fsBadge: HTMLElement | null = null;
   private fullscreen = false;
   private hscrollEl!: HTMLDivElement;
   private hscrollInput!: HTMLInputElement;
+  /** live IBKR orders/positions strip for this pane's symbol */
+  private ibStripEl!: HTMLElement;
+  private ibStripKey = "";
+  /** bar replay (forex backtesting — virtual trades only, no broker calls) */
+  private replay: ReplayState | null = null;
+  private replayLoading = false;
+  private replayTimer: number | null = null;
+  private replayBarEl!: HTMLElement;
+  private replayBtn!: HTMLButtonElement;
+  private replaySettings: ReplaySettings = clampReplaySettings(DEFAULT_REPLAY_SETTINGS);
 
   private candles: Candle[] = [];
   /** bumped on every (re)load so a slow older response can't overwrite a newer one */
   private loadSeq = 0;
   /** ids of the indicators this pane is currently showing (order = draw order) */
   private activeIds: string[] = [];
+  /** active indicators whose chart output is temporarily hidden (eye toggle) */
+  private hiddenIds = new Set<string>();
   /** computed output per active indicator id */
   private outputs = new Map<string, IndicatorOutput>();
   private indBtn!: HTMLButtonElement;
@@ -113,6 +160,21 @@ export class ChartPane {
     if (sym && sym !== this.symbol.toUpperCase()) return;
     this.shapes = listShapes(this.symbol);
     this.requestFitAndDraw();
+  };
+  /** IBKR orders/positions changed — refresh overlay lines and the action strip */
+  private onIbOrdersChanged = (): void => {
+    this.renderIbStrip();
+    this.requestFitAndDraw();
+  };
+  /** keep every pane of the same symbol in sync when custom candle colors change */
+  private onCandleColorsChanged = (): void => {
+    const next = candleColorOverride(this.symbol);
+    const cur = this.candleColors;
+    if (next === cur) return;
+    if (next && cur && next.up === cur.up && next.down === cur.down) return;
+    this.candleColors = next;
+    this.syncCandleColorBtn();
+    this.draw();
   };
   /** user-edited parameter values per active indicator id */
   private paramsById = new Map<string, IndParams>();
@@ -137,6 +199,7 @@ export class ChartPane {
   /** Snapshots of shapes removed by undo/eraser/clear/delete, newest last. */
   private redoStack: Shape[][] = [];
   private pending: Anchor[] = [];
+  private pathLastTap: { t: number; p: number; at: number } | null = null;
   private rectTouchDrag: { pointerId: number; anchor: Anchor; x: number; y: number } | null = null;
   private brushPts: Anchor[] | null = null;
   private brushLastPx: { x: number; y: number } | null = null;
@@ -169,7 +232,7 @@ export class ChartPane {
   private shapeDrag: {
     kind: "move" | "entry" | "stop" | "target" | "extend"
       | "profile-a" | "profile-b" | "ellipse-a" | "ellipse-b" | "circle-a" | "circle-b"
-      | "fib-a" | "fib-b" | "fib-right";
+      | "fib-a" | "fib-b" | "fib-right" | `path-${number}`;
     id: string;
     startX: number;           // canvas-relative px at drag start
     /** fib-right only: smallest canvas x the right edge may reach */
@@ -186,6 +249,12 @@ export class ChartPane {
   } | null = null;
   /** magnet mode: new drawing anchors snap to the nearest O/H/L/C */
   private magnetOn = false;
+  /** session-breakout event ids removed from the panel (stable across recomputes) */
+  private removedBreakoutIds = new Set<string>();
+  /** event ids already announced so the sound/toast fires only once */
+  private notifiedEventIds = new Set<string>();
+  private breakoutBtn!: HTMLButtonElement;
+  private breakoutPanel: HTMLElement | null = null;
   /** line style chosen for the in-progress drawing (also drives its preview) */
   private pendingLineStyle: NonNullable<Shape["lineStyle"]> | undefined;
   /** pointer-down position and whether it moved enough to count as a drag,
@@ -198,16 +267,21 @@ export class ChartPane {
   constructor(id: number, symbol: string, timeframe: Timeframe, cb: PaneCallbacks) {
     this.id = id; this.symbol = symbol; this.timeframe = timeframe; this.cb = cb;
     this.matrixMode = isMatrixSymbol(symbol);
+    this.candleColors = candleColorOverride(symbol);
     this.shapes = listShapes(symbol, timeframe);
     const indState = this.readIndicatorState();
     this.activeIds = indState.ids;
     this.paramsById = indState.params;
+    this.hiddenIds = indState.hidden;
     this.buildDom();
     window.addEventListener(FAV_EVENT, this.onFavoritesChanged);
     window.addEventListener(SHAPES_EVENT, this.onShapesChanged);
     window.addEventListener(TZ_EVENT, this.onTimezoneChanged);
+    window.addEventListener(IB_ORDERS_EVENT, this.onIbOrdersChanged);
+    window.addEventListener(CANDLE_COLORS_EVENT, this.onCandleColorsChanged);
     this.syncTimezoneButton();
     this.renderLegend();
+    this.renderIbStrip();
     this.requestFitAndDraw();
     this.countdownTimer = window.setInterval(() => this.updateCountdown(), 1000);
   }
@@ -257,6 +331,18 @@ export class ChartPane {
     });
     this.indBtn = indBtn;
 
+    // Session-breakout events panel (📋) — lists breakouts and lets you remove them
+    const breakoutBtn = document.createElement("button");
+    breakoutBtn.textContent = "📋";
+    breakoutBtn.className = "kind-btn";
+    breakoutBtn.title = "session breakout events";
+    breakoutBtn.setAttribute("aria-label", "session breakout events");
+    breakoutBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.toggleBreakoutPanel();
+    });
+    this.breakoutBtn = breakoutBtn;
+
     const tvBtn = document.createElement("button");
     tvBtn.textContent = "TV";
     tvBtn.className = "kind-btn";
@@ -271,6 +357,21 @@ export class ChartPane {
     matrixBtn.addEventListener("click", () => this.toggleMatrix());
     this.matrixBtn = matrixBtn;
     this.syncMatrixBtn();
+
+    // per-symbol candle color picker (additive overlay on the active theme)
+    const colorBtn = document.createElement("button");
+    colorBtn.textContent = "CC";
+    colorBtn.className = "kind-btn";
+    colorBtn.title = "custom candle colors (up/down) for this symbol";
+    colorBtn.setAttribute("aria-label", "custom candle colors");
+    colorBtn.setAttribute("aria-haspopup", "dialog");
+    colorBtn.setAttribute("aria-expanded", "false");
+    colorBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.toggleCandleColorPanel(colorBtn);
+    });
+    this.candleColorBtn = colorBtn;
+    this.syncCandleColorBtn();
 
     this.priceEl = document.createElement("span");
     this.priceEl.className = "price";
@@ -293,7 +394,32 @@ export class ChartPane {
     rm.title = "remove pane";
     rm.addEventListener("click", () => this.remove());
 
-    this.headerEl.append(sym, this.tfSelect, this.wlBtn, indBtn, tvBtn, matrixBtn, this.priceEl, this.countdownEl, expand, rm);
+    // bar-replay trigger (forex USD-leg pairs) — virtual trading only
+    const replayBtn = document.createElement("button");
+    replayBtn.textContent = "Replay";
+    replayBtn.className = "kind-btn replay-btn";
+    replayBtn.setAttribute("aria-label", "start bar replay backtest");
+    replayBtn.hidden = true;
+    replayBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void this.toggleReplay();
+    });
+    this.replayBtn = replayBtn;
+
+    // IBKR standalone FX order ticket trigger
+    const tradeBtn = document.createElement("button");
+    tradeBtn.textContent = "Trade";
+    tradeBtn.className = "kind-btn ib-trade-btn";
+    tradeBtn.title = "Buy/Sell Stop or Limit order on IBKR (USD FX pair or US stock)";
+    tradeBtn.setAttribute("aria-label", "place order on IBKR");
+    tradeBtn.hidden = true;
+    tradeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      this.openTradeTicket();
+    });
+    this.tradeBtn = tradeBtn;
+
+    this.headerEl.append(sym, this.tfSelect, this.wlBtn, indBtn, this.breakoutBtn, tvBtn, matrixBtn, colorBtn, replayBtn, tradeBtn, this.priceEl, this.countdownEl, expand, rm);
     this.wrap.append(this.headerEl);
 
     // active-indicator legend (chips with a remove ×) — hidden when none
@@ -331,6 +457,36 @@ export class ChartPane {
     this.hscrollEl.append(this.hscrollInput);
     this.wrap.append(this.hscrollEl);
 
+    // live IBKR order/position actions for this pane's FX pair
+    this.ibStripEl = document.createElement("div");
+    this.ibStripEl.className = "ib-strip";
+    this.ibStripEl.hidden = true;
+    this.ibStripEl.setAttribute("aria-label", "IBKR open orders and position");
+    this.ibStripEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+    this.wrap.append(this.ibStripEl);
+
+    // bar-replay control strip (virtual trades only)
+    this.replayBarEl = document.createElement("div");
+    this.replayBarEl.className = "replay-bar";
+    this.replayBarEl.hidden = true;
+    this.replayBarEl.setAttribute("aria-label", "bar replay controls");
+    this.replayBarEl.addEventListener("pointerdown", (e) => e.stopPropagation());
+    this.replayBarEl.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+    this.replayBarEl.addEventListener("click", (e) => {
+      const btn = (e.target as HTMLElement).closest("button[data-a]") as HTMLButtonElement | null;
+      if (!btn || btn.disabled) return;
+      this.onReplayAction(btn.dataset.a || "");
+    });
+    this.replayBarEl.addEventListener("change", (e) => {
+      const el = e.target as HTMLElement;
+      if (el instanceof HTMLSelectElement) {
+        if (el.dataset.r === "speed") this.onReplaySpeedChange(Number(el.value));
+        return;
+      }
+      if (el instanceof HTMLInputElement) this.applyReplaySettingsFromInputs();
+    });
+    this.wrap.append(this.replayBarEl);
+
     // Tooltip for date/time when hovering candles
     this.canvas.addEventListener("wheel", this.onWheel, { passive: false });
     this.canvas.addEventListener("pointerdown", this.onPointerDown);
@@ -339,6 +495,8 @@ export class ChartPane {
     this.canvas.addEventListener("pointercancel", this.onPointerUp);
     this.canvas.addEventListener("pointerleave", this.onPointerLeave);
     this.canvas.addEventListener("dblclick", this.onDoubleClick);
+    this.canvas.tabIndex = 0;
+    this.canvas.addEventListener("keydown", this.onCanvasKeyDown);
     this.canvas.addEventListener("contextmenu", (e) => {
       if (this.drawTool !== "cross" || this.pending.length || this.brushPts || this.overPriceAxis(e.clientX)
         || this.shapeIndexAt(e.clientX, e.clientY) >= 0) e.preventDefault();
@@ -375,6 +533,7 @@ export class ChartPane {
 
   async load(): Promise<void> {
     const seq = ++this.loadSeq;
+    if (this.replay) this.clearReplayState();
     // Cancel the previous symbol/timeframe's live feeds immediately. Without
     // this, a slow websocket or poll can keep writing old bars into the chart
     // after a timeframe switch and make the pane look frozen.
@@ -732,18 +891,24 @@ export class ChartPane {
   private indStorageKey(): string { return `multi-chart:inds:${this.symbol.toUpperCase()}`; }
 
   /** Load the active ids and their saved parameter overrides. */
-  private readIndicatorState(): { ids: string[]; params: Map<string, IndParams> } {
+  private readIndicatorState(): { ids: string[]; params: Map<string, IndParams>; hidden: Set<string> } {
     const params = new Map<string, IndParams>();
+    const hidden = new Set<string>();
     try {
       const raw = window.localStorage.getItem(this.indStorageKey());
       if (raw) {
         const parsed = JSON.parse(raw) as unknown;
-        // v2: { v: 2, ids: string[], params: { [id]: IndParams } }
+        // v2: { v: 2, ids: string[], params: { [id]: IndParams }, hidden: string[] }
         if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          const obj = parsed as { ids?: unknown; params?: unknown };
+          const obj = parsed as { ids?: unknown; params?: unknown; hidden?: unknown };
           const ids = Array.isArray(obj.ids)
             ? obj.ids.filter((x): x is string => typeof x === "string" && indicatorById.has(x))
             : [...DEFAULT_INDICATORS];
+          if (Array.isArray(obj.hidden)) {
+            for (const id of obj.hidden) {
+              if (typeof id === "string" && ids.includes(id)) hidden.add(id);
+            }
+          }
           if (obj.params && typeof obj.params === "object") {
             for (const [id, rawParams] of Object.entries(obj.params as Record<string, unknown>)) {
               const def = indicatorById.get(id);
@@ -759,18 +924,19 @@ export class ChartPane {
               params.set(id, values);
             }
           }
-          return { ids, params };
+          return { ids, params, hidden };
         }
         // v1 migration: bare array of ids
         if (Array.isArray(parsed)) {
           return {
             ids: parsed.filter((x): x is string => typeof x === "string" && indicatorById.has(x)),
             params,
+            hidden,
           };
         }
       }
     } catch { /* storage blocked — use defaults */ }
-    return { ids: [...DEFAULT_INDICATORS], params };
+    return { ids: [...DEFAULT_INDICATORS], params, hidden };
   }
 
   private saveActiveIndicators(): void {
@@ -782,7 +948,12 @@ export class ChartPane {
       }
       window.localStorage.setItem(
         this.indStorageKey(),
-        JSON.stringify({ v: 2, ids: this.activeIds, params }),
+        JSON.stringify({
+          v: 2,
+          ids: this.activeIds,
+          params,
+          hidden: [...this.hiddenIds].filter((id) => this.activeIds.includes(id)),
+        }),
       );
     } catch { /* ignore */ }
   }
@@ -797,12 +968,18 @@ export class ChartPane {
   /** Recompute every active indicator against the current candle array. */
   private recomputeIndicators(): void {
     this.outputs.clear();
-    if (this.candles.length === 0) return;
+    if (this.candles.length === 0) {
+      this.updateBreakoutButton();
+      return;
+    }
     for (const id of this.activeIds) {
       const def = indicatorById.get(id);
       if (!def) continue;
       try { this.outputs.set(id, def.compute(this.candles, this.paramValues(id))); } catch { /* skip broken output */ }
     }
+    this.notifyBreakoutEvents();
+    this.updateBreakoutButton();
+    if (this.breakoutPanel) this.renderBreakoutPanelList();
   }
 
   /** How many oscillator strips fit comfortably in this pane's current height. */
@@ -828,6 +1005,7 @@ export class ChartPane {
       }
     }
     this.activeIds.push(id);
+    this.hiddenIds.delete(id);
     this.recomputeIndicators();
     this.saveActiveIndicators();
     this.renderLegend();
@@ -842,6 +1020,7 @@ export class ChartPane {
     if (this.settingsId === id) this.closeIndicatorSettings();
     const def = indicatorById.get(id);
     this.activeIds.splice(idx, 1);
+    this.hiddenIds.delete(id);
     this.outputs.delete(id);
     this.saveActiveIndicators();
     this.renderLegend();
@@ -852,7 +1031,28 @@ export class ChartPane {
 
   private syncPanelItem(id: string): void {
     const item = this.indPanel?.querySelector<HTMLElement>(`.ind-item[data-id="${id}"]`);
-    item?.classList.toggle("active", this.activeIds.includes(id));
+    if (!item) return;
+    const active = this.activeIds.includes(id);
+    item.classList.toggle("active", active);
+    const eye = item.querySelector<HTMLElement>(".ind-item-eye");
+    if (eye) {
+      const hidden = this.hiddenIds.has(id);
+      eye.style.display = active ? "" : "none";
+      eye.textContent = hidden ? "🙈" : "👁";
+      eye.title = `${hidden ? "show" : "hide"} ${indicatorById.get(id)?.name ?? id}`;
+      eye.setAttribute("aria-label", eye.title);
+      eye.classList.toggle("off", hidden);
+    }
+  }
+
+  private toggleIndicatorVisibility(id: string): void {
+    if (!this.activeIds.includes(id)) return;
+    if (this.hiddenIds.has(id)) this.hiddenIds.delete(id);
+    else this.hiddenIds.add(id);
+    this.saveActiveIndicators();
+    this.renderLegend();
+    this.syncPanelItem(id);
+    this.requestFitAndDraw();
   }
 
   private toggleIndicator(id: string, item?: HTMLElement): void {
@@ -873,6 +1073,8 @@ export class ChartPane {
       chip.className = "ind-chip";
       chip.dataset.id = def.id;
       chip.title = def.name;
+      const hidden = this.hiddenIds.has(def.id);
+      chip.classList.toggle("is-hidden", hidden);
       const out = this.outputs.get(def.id);
       const color = out?.plots[0]?.color ?? (def.kind === "overlay" ? "#2962ff" : "#9c27b0");
       const dot = document.createElement("span");
@@ -881,6 +1083,15 @@ export class ChartPane {
       const label = document.createElement("span");
       label.className = "ind-chip-label";
       label.textContent = out?.label ?? def.short;
+      const eye = document.createElement("button");
+      eye.className = "ind-chip-eye" + (hidden ? " off" : "");
+      eye.textContent = "👁";
+      eye.title = `${hidden ? "show" : "hide"} ${def.name}`;
+      eye.setAttribute("aria-label", eye.title);
+      eye.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.toggleIndicatorVisibility(def.id);
+      });
       const gear = document.createElement("button");
       gear.className = "ind-chip-gear";
       gear.textContent = "⚙";
@@ -898,7 +1109,7 @@ export class ChartPane {
         e.stopPropagation();
         this.removeIndicator(def.id);
       });
-      chip.append(dot, label, gear, x);
+      chip.append(dot, label, eye, gear, x);
       this.legendEl.append(chip);
     }
   }
@@ -1072,7 +1283,28 @@ export class ChartPane {
     badge.className = "ind-item-badge";
     badge.textContent = def.kind === "overlay" ? "price" : "pane";
 
-    item.append(dot, name, star, badge);
+    const eye = document.createElement("span");
+    eye.className = "ind-item-eye";
+    eye.dataset.id = def.id;
+    eye.setAttribute("role", "button");
+    eye.tabIndex = 0;
+    eye.style.display = this.activeIds.includes(def.id) ? "" : "none";
+    const hidden = this.hiddenIds.has(def.id);
+    eye.textContent = hidden ? "🙈" : "👁";
+    eye.title = `${hidden ? "show" : "hide"} ${def.name}`;
+    eye.setAttribute("aria-label", eye.title);
+    eye.classList.toggle("off", hidden);
+    const toggleEye = (e: Event) => {
+      e.stopPropagation();
+      if (!this.activeIds.includes(def.id)) return;
+      this.toggleIndicatorVisibility(def.id);
+    };
+    eye.addEventListener("click", toggleEye);
+    eye.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggleEye(e); }
+    });
+
+    item.append(dot, name, star, eye, badge);
     item.addEventListener("click", () => this.toggleIndicator(def.id, item));
     item.addEventListener("keydown", (e) => {
       if (e.key === "Enter" || e.key === " ") { e.preventDefault(); this.toggleIndicator(def.id, item); }
@@ -1086,6 +1318,213 @@ export class ChartPane {
     this.indPanel?.remove();
     this.indPanel = null;
     this.indSearch = null;
+  }
+
+  // ─── session breakout events panel ──────────────────────────────────
+  private onBreakoutDocPointerDown = (e: PointerEvent): void => {
+    if (!this.breakoutPanel) return;
+    const t = e.target as Node;
+    if (this.breakoutPanel.contains(t) || this.breakoutBtn.contains(t)) return;
+    this.closeBreakoutPanel();
+  };
+
+  private onBreakoutDocKeyDown = (e: KeyboardEvent): void => {
+    if (e.key === "Escape" && this.breakoutPanel) {
+      e.stopPropagation();
+      this.closeBreakoutPanel();
+    }
+  };
+
+  /** Visible indicator events (newest first), minus the ones hidden from the panel. */
+  private breakoutEvents(): IndEvent[] {
+    const out: IndEvent[] = [];
+    for (const id of this.activeIds) {
+      const events = this.outputs.get(id)?.events;
+      if (events?.length) out.push(...events);
+    }
+    return out
+      .filter((ev) => !this.removedBreakoutIds.has(ev.id))
+      .sort((a, b) => b.time - a.time);
+  }
+
+  private updateBreakoutButton(): void {
+    if (!this.breakoutBtn) return;
+    const n = this.activeIds.includes("sessionbreakout") ? this.breakoutEvents().length : 0;
+    this.breakoutBtn.textContent = n > 0 ? `📋 ${n > 99 ? "99+" : n}` : "📋";
+    this.breakoutBtn.classList.toggle("has-events", n > 0);
+    this.breakoutBtn.title = n > 0 ? `${n} session breakout events` : "session breakout events";
+  }
+
+  private toggleBreakoutPanel(): void {
+    if (this.breakoutPanel) { this.closeBreakoutPanel(); return; }
+
+    const panel = document.createElement("div");
+    panel.className = "ind-panel breakout-panel";
+    panel.addEventListener("click", (e) => e.stopPropagation());
+
+    const head = document.createElement("div");
+    head.className = "ind-panel-head";
+    const title = document.createElement("span");
+    title.textContent = "Session Breakouts";
+    const count = document.createElement("span");
+    count.className = "breakout-count";
+    const close = document.createElement("button");
+    close.className = "ind-panel-close";
+    close.textContent = "×";
+    close.title = "close breakout events";
+    close.addEventListener("click", () => this.closeBreakoutPanel());
+    head.append(title, count, close);
+
+    const body = document.createElement("div");
+    body.className = "ind-panel-body breakout-panel-body";
+    panel.append(head, body);
+
+    this.breakoutPanel = panel;
+    this.renderBreakoutPanelList();
+    this.positionFixedPanel(panel, this.breakoutBtn);
+    document.addEventListener("pointerdown", this.onBreakoutDocPointerDown, true);
+    document.addEventListener("keydown", this.onBreakoutDocKeyDown, true);
+  }
+
+  private renderBreakoutPanelList(): void {
+    if (!this.breakoutPanel) return;
+    const body = this.breakoutPanel.querySelector<HTMLElement>(".breakout-panel-body");
+    if (!body) return;
+    const events = this.activeIds.includes("sessionbreakout") ? this.breakoutEvents() : [];
+    const count = this.breakoutPanel.querySelector<HTMLElement>(".breakout-count");
+    if (count) count.textContent = String(events.length);
+
+    body.textContent = "";
+    if (events.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "ind-panel-empty";
+      empty.textContent = this.activeIds.includes("sessionbreakout")
+        ? "No session breakouts in the selected lookback."
+        : "Add the Session Breakouts indicator to list events.";
+      body.append(empty);
+      return;
+    }
+
+    for (const ev of events) {
+      const row = document.createElement("div");
+      row.className = "breakout-row" + (ev.dir > 0 ? " up" : " down");
+
+      const when = document.createElement("span");
+      when.className = "breakout-when";
+      const clock = document.createElement("b");
+      clock.textContent = formatChartTime(ev.time);
+      const day = document.createElement("small");
+      day.textContent = formatChartDate(ev.time);
+      when.append(clock, day);
+
+      const text = document.createElement("span");
+      text.className = "breakout-text";
+      const label = document.createElement("b");
+      label.textContent = ev.label;
+      const detail = document.createElement("small");
+      detail.textContent = `${ev.breakingSession} · ${fmtPrice(ev.level)} → ${fmtPrice(ev.breakoutPrice)}`;
+      text.append(label, detail);
+
+      const go = document.createElement("button");
+      go.className = "breakout-go";
+      go.textContent = "◎";
+      go.title = "show this breakout on the chart";
+      go.setAttribute("aria-label", "show this breakout on the chart");
+      go.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.scrollToTime(ev.time);
+      });
+
+      const del = document.createElement("button");
+      del.className = "breakout-del";
+      del.textContent = "×";
+      del.title = "hide this breakout";
+      del.setAttribute("aria-label", "hide this breakout");
+      del.addEventListener("click", (e) => {
+        e.stopPropagation();
+        this.removedBreakoutIds.add(ev.id);
+        this.renderBreakoutPanelList();
+        this.updateBreakoutButton();
+        this.requestFitAndDraw();
+      });
+
+      row.append(when, text, go, del);
+      body.append(row);
+    }
+  }
+
+  private closeBreakoutPanel(): void {
+    document.removeEventListener("pointerdown", this.onBreakoutDocPointerDown, true);
+    document.removeEventListener("keydown", this.onBreakoutDocKeyDown, true);
+    this.breakoutPanel?.remove();
+    this.breakoutPanel = null;
+  }
+
+  /** Fixed-position a popover under its header button, kept inside the viewport. */
+  private positionFixedPanel(panel: HTMLElement, anchor: HTMLElement): void {
+    const rect = anchor.getBoundingClientRect();
+    const w = Math.min(340, Math.max(220, window.innerWidth * 0.85));
+    const railCollapsed = document.body.classList.contains("rail-collapsed");
+    const wlOpen = document.body.classList.contains("wl-open");
+    const railWidth = wlOpen ? 232 : (railCollapsed ? 34 : 78);
+    const minLeft = railWidth + 8;
+    const maxLeft = window.innerWidth - w - 8;
+    const left = Math.max(minLeft, Math.min(rect.left, maxLeft));
+    panel.style.left = `${left}px`;
+    panel.style.top = `${rect.bottom + 4}px`;
+    panel.style.right = "auto";
+    document.body.append(panel);
+    // Lift the popover if the pane sits low in the viewport.
+    const margin = 8;
+    const pr = panel.getBoundingClientRect();
+    if (pr.bottom > window.innerHeight - margin) {
+      const lift = Math.min(pr.bottom - (window.innerHeight - margin), Math.max(0, pr.top - margin));
+      if (lift > 0) panel.style.top = `${pr.top - lift}px`;
+    }
+  }
+
+  /** Center the chart on a timestamp (used by the breakout panel jump buttons). */
+  private scrollToTime(t: number): void {
+    const total = this.candles.length;
+    if (total === 0) return;
+    let idx = this.candles.findIndex((c) => c.t >= t);
+    if (idx < 0) idx = total - 1;
+    const n = Math.min(this.visibleBars, total);
+    const maxOffset = Math.max(0, total - n);
+    this.offsetBars = Math.max(0, Math.min(maxOffset, Math.round(total - idx - n / 2)));
+    this.futureBars = DEFAULT_FUTURE_BARS;
+    this.syncHscroll();
+    this.requestFitAndDraw();
+  }
+
+  /** Toast + chime for breakouts that appear on the newest bars (never for
+   *  historical backfill, so adding the indicator can't spam dozens of alerts). */
+  private notifyBreakoutEvents(): void {
+    if (!this.activeIds.includes("sessionbreakout")) return;
+    const events = this.outputs.get("sessionbreakout")?.events;
+    if (!events?.length || !this.candles.length) return;
+    const params = this.paramValues("sessionbreakout");
+    const alerts = params.alerts !== false;
+    const sound = params.sound !== false;
+    const lastT = this.candles[this.candles.length - 1].t;
+    const prevT = this.candles.length > 1 ? this.candles[this.candles.length - 2].t : lastT - 60_000;
+    const freshFrom = lastT - Math.max(60_000, lastT - prevT) * 2;
+    for (const ev of events) {
+      if (this.notifiedEventIds.has(ev.id)) continue;
+      this.notifiedEventIds.add(ev.id);
+      if (!alerts || ev.time < freshFrom) continue;
+      const side = ev.dir > 0 ? "high" : "low";
+      const body = ev.sourceSession === "Daily"
+        ? (ev.breakingSession === "Market"
+          ? `Daily ${side} ${fmtPrice(ev.level)} taken out · ${fmtPrice(ev.breakoutPrice)}`
+          : `Daily ${side} ${fmtPrice(ev.level)} taken out by ${ev.breakingSession} · ${fmtPrice(ev.breakoutPrice)}`)
+        : `${ev.breakingSession} broke ${ev.sourceSession} ${side} ${fmtPrice(ev.level)} · ${fmtPrice(ev.breakoutPrice)}`;
+      notifyEvent(
+        ev.label,
+        body,
+        { sound },
+      );
+    }
   }
 
   // ─── indicator settings ────────────────────────────────────────────
@@ -1264,7 +1703,7 @@ export class ChartPane {
     const head = document.createElement("div");
     head.className = "ind-panel-head";
     const title = document.createElement("span");
-    title.textContent = `${shape.kind === "fib" ? "Fib retracement" : shape.kind} · Properties`;
+    title.textContent = `${shape.kind === "fib" ? "Fib retracement" : shape.kind === "position" ? "Long/Short R:R" : shape.kind} · Properties`;
     const close = document.createElement("button");
     close.className = "ind-panel-close";
     close.type = "button";
@@ -1655,6 +2094,21 @@ export class ChartPane {
       body.append(levelsHead, fibLevelsBox, fibAddRow);
     } else body.append(colorRow);
     body.append(widthRow);
+    // Trend lines / straight lines / rays can be stretched past their anchors.
+    if (shape.kind === "trend" || shape.kind === "line" || shape.kind === "ray") {
+      body.append(
+        makeCheckRow("Extend left", "Extend the line past its first point",
+          shape.extendLeft === true,
+          (current, value) => { current.extendLeft = value; }),
+      );
+      if (shape.kind !== "ray") {
+        body.append(
+          makeCheckRow("Extend right", "Extend the line past its second point",
+            shape.extendRight === true,
+            (current, value) => { current.extendRight = value; }),
+        );
+      }
+    }
     if (isFib) {
       body.append(
         makeCheckRow("Price labels", "Show fibonacci price labels", shape.fibLabels !== false,
@@ -1683,6 +2137,34 @@ export class ChartPane {
       updateShape((current) => { current.locked = locked.checked; });
       deleteButton.disabled = locked.checked;
     });
+    let execButton: HTMLButtonElement | null = null;
+    const fxExec = fxPairParts(this.symbol);
+    const execSym = ibExecSymbol(this.symbol);
+    if (shape.kind === "position" && execSym) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "drawing-execute";
+      const posPts = shape.pts ?? [];
+      const posEntry = Number(posPts[0]?.p);
+      const posStop = Number(posPts[1]?.p);
+      const posTarget = Number(posPts[2]?.p);
+      const isLong = posTarget > posEntry || (posTarget === posEntry && posStop < posEntry);
+      const sideTxt = isLong ? "BUY" : "SELL";
+      btn.textContent = `Execute ${sideTxt} on IBKR`;
+      btn.title = `open the IBKR order ticket for this ${sideTxt} Long/Short R:R drawing (paper gateway by default)`;
+      btn.setAttribute("aria-label", `Execute ${sideTxt} position drawing on IBKR`);
+      btn.disabled = shape.locked === true;
+      locked.addEventListener("change", () => { btn.disabled = locked.checked; });
+      foot.append(btn);
+      execButton = btn;
+    } else if (shape.kind === "position") {
+      const hint = document.createElement("div");
+      hint.className = "ib-hint ib-exec-hint";
+      hint.textContent = fxExec
+        ? `IBKR execution here supports USD pairs only - ${this.symbol} has no USD leg.`
+        : "IBKR execution is available on USD FX pairs (EURUSD=X, GBPUSD=X, USDJPY=X, AUDUSD=X, USDCAD=X, NZDUSD=X) and US stocks (NVDA, AAPL, MSFT, ...).";
+      body.append(hint);
+    }
     foot.append(deleteButton);
     panel.append(head, body, foot);
     document.body.append(panel);
@@ -1714,6 +2196,24 @@ export class ChartPane {
       if (event.key === "Escape") closePanel();
     };
     close.addEventListener("click", closePanel);
+    if (execButton) {
+      const btn = execButton;
+      btn.addEventListener("click", () => {
+        const current = this.shapes.find((item) => item.id === shape.id);
+        if (!current || current.locked) return;
+        closePanel();
+        const execSym = ibExecSymbol(this.symbol);
+        if (execSym?.kind === "crypto") {
+          toast("R:R Execute is not available for crypto orders — use the Trade ticket for standalone LMT/MKT orders only.", "alert", 6500);
+          return;
+        }
+        openIbOrderModal({
+          symbol: this.symbol,
+          shape: current,
+          onPlaced: () => { void refreshIbOrders(); },
+        });
+      });
+    }
     window.setTimeout(() => {
       document.addEventListener("pointerdown", onOutside, true);
       document.addEventListener("keydown", onEscape, true);
@@ -1781,6 +2281,133 @@ export class ChartPane {
     b.setAttribute("aria-pressed", this.matrixMode ? "true" : "false");
   }
 
+  // ─── per-symbol candle color picker (additive; themes stay untouched) ──
+  private toggleCandleColorPanel(anchor: HTMLElement): void {
+    if (this.candleColorPanel) { this.closeCandleColorPanel(); return; }
+    const base = this.matrixMode ? matrixPalette() : palette();
+    const cur = this.candleColors ?? { up: base.up, down: base.down };
+
+    const panel = document.createElement("div");
+    panel.className = "ind-panel candle-color-panel";
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-label", `Candle colors for ${this.symbol}`);
+    panel.addEventListener("pointerdown", (e) => e.stopPropagation());
+    panel.addEventListener("click", (e) => e.stopPropagation());
+
+    const head = document.createElement("div");
+    head.className = "ind-panel-head";
+    const headTitle = document.createElement("span");
+    headTitle.textContent = `Candle colors · ${this.symbol}`;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "ind-panel-close";
+    closeBtn.setAttribute("aria-label", "Close candle color picker");
+    closeBtn.textContent = "×";
+    closeBtn.addEventListener("click", () => this.closeCandleColorPanel());
+    head.append(headTitle, closeBtn);
+
+    const body = document.createElement("div");
+    body.className = "candle-color-body";
+
+    let draft: CandleColorOverride = { ...cur };
+    const apply = (): void => {
+      this.candleColors = { ...draft };
+      setCandleColorOverride(this.symbol, this.candleColors);
+      this.syncCandleColorBtn();
+      this.draw();
+    };
+    const makeRow = (labelText: string, value: string, onPick: (v: string) => void): HTMLElement => {
+      const row = document.createElement("label");
+      row.className = "candle-color-row";
+      const span = document.createElement("span");
+      span.textContent = labelText;
+      const input = document.createElement("input");
+      input.type = "color";
+      input.value = /^#[0-9a-f]{6}$/i.test(value) ? value : "#26a69a";
+      input.setAttribute("aria-label", `${labelText} color`);
+      input.addEventListener("input", () => onPick(input.value));
+      row.append(span, input);
+      return row;
+    };
+    body.append(
+      makeRow("Up / bullish candle", draft.up, (v) => { draft = { ...draft, up: v }; apply(); }),
+      makeRow("Down / bearish candle", draft.down, (v) => { draft = { ...draft, down: v }; apply(); }),
+    );
+
+    const actions = document.createElement("div");
+    actions.className = "candle-color-actions";
+    const resetBtn = document.createElement("button");
+    resetBtn.type = "button";
+    resetBtn.className = "btn";
+    resetBtn.textContent = "Reset to theme";
+    resetBtn.title = "clear the custom candle colors for this symbol";
+    resetBtn.addEventListener("click", () => {
+      this.candleColors = null;
+      setCandleColorOverride(this.symbol, null);
+      this.syncCandleColorBtn();
+      this.draw();
+      this.closeCandleColorPanel();
+    });
+    actions.append(resetBtn);
+    body.append(actions);
+
+    panel.append(head, body);
+    document.body.append(panel);
+
+    // Position under the button and clamp to the viewport (same pattern as help panel).
+    const r = anchor.getBoundingClientRect();
+    const pr = panel.getBoundingClientRect();
+    const margin = 8;
+    let left = Math.min(r.left, window.innerWidth - margin - pr.width);
+    left = Math.max(margin, left);
+    let top = r.bottom + 4;
+    if (top + pr.height > window.innerHeight - margin) {
+      top = Math.max(margin, window.innerHeight - margin - pr.height);
+    }
+    panel.style.left = `${Math.round(left)}px`;
+    panel.style.top = `${Math.round(top)}px`;
+
+    this.candleColorPanel = panel;
+    anchor.classList.add("open");
+    anchor.setAttribute("aria-expanded", "true");
+    document.addEventListener("pointerdown", this.onCandleColorOutside, true);
+    document.addEventListener("keydown", this.onCandleColorKey, true);
+  }
+
+  private onCandleColorOutside = (e: PointerEvent): void => {
+    if (!this.candleColorPanel) return;
+    const t = e.target as Node | null;
+    if (t && (this.candleColorPanel.contains(t) || this.candleColorBtn?.contains(t))) return;
+    this.closeCandleColorPanel();
+  };
+
+  private onCandleColorKey = (e: KeyboardEvent): void => {
+    if (e.key !== "Escape" || !this.candleColorPanel) return;
+    e.stopPropagation();
+    this.closeCandleColorPanel();
+  };
+
+  private closeCandleColorPanel(): void {
+    document.removeEventListener("pointerdown", this.onCandleColorOutside, true);
+    document.removeEventListener("keydown", this.onCandleColorKey, true);
+    this.candleColorPanel?.remove();
+    this.candleColorPanel = null;
+    if (this.candleColorBtn) {
+      this.candleColorBtn.classList.remove("open");
+      this.candleColorBtn.setAttribute("aria-expanded", "false");
+    }
+  }
+
+  private syncCandleColorBtn(): void {
+    const b = this.candleColorBtn;
+    if (!b) return;
+    const custom = this.candleColors !== null;
+    b.classList.toggle("candle-custom-on", custom);
+    b.title = custom && this.candleColors
+      ? `custom candle colors · up ${this.candleColors.up} / down ${this.candleColors.down} (click to edit)`
+      : "custom candle colors (up/down) for this symbol";
+  }
+
   // ─── rendering ─────────────────────────────────────────────────────
   private visibleSlice(): { slice: Candle[]; offset: number } {
     const total = this.candles.length;
@@ -1790,9 +2417,830 @@ export class ChartPane {
     return { slice: this.candles.slice(total - this.offsetBars - n, total - this.offsetBars), offset: total - this.offsetBars - n };
   }
 
+  /** Live IBKR entry/TP/SL/position lines drawn over the chart (never saved). */
+  private drawIbOverlay(ctx: CanvasRenderingContext2D, dctx: DrawCtx): void {
+    const sym = this.symbol.toUpperCase();
+    if (!ibExecSymbol(sym)) return;
+    const snap = getIbOrdersSnapshot();
+    const orders = snap.orders.filter((o) => o.symbol === sym && ibWorkingStatus(o.status));
+    const heldPositions = snap.positions.filter((p) => p.symbol === sym && p.position !== 0);
+    const pos = heldPositions.reduce((sum, p) => sum + p.position, 0);
+    if (!orders.length && pos === 0) return;
+
+    const lines: { price: number; label: string; color: string; dash: number[] }[] = [];
+    if (pos !== 0) {
+      const avg = heldPositions[0]?.avgCost ?? 0;
+      if (Number.isFinite(avg) && avg > 0) {
+        lines.push({
+          price: avg,
+          label: `IB ${pos > 0 ? "LONG" : "SHORT"} ${fmtIbQty(sym, Math.abs(pos))} @ ${fmtIbPrice(sym, avg)}`,
+          color: pos > 0 ? "#26a69a" : "#ef5350",
+          dash: [],
+        });
+      }
+    }
+    for (const o of orders) {
+      const isChild = o.parentId > 0;
+      let price: number | null = null;
+      let label = "";
+      let color = "#ffb300";
+      const dash = [5, 4];
+      const qty = fmtIbQty(sym, Math.abs(o.totalQuantity));
+      const side = o.action === "BUY" ? "BUY" : "SELL";
+      if (!isChild) {
+        if (o.orderType === "LMT") {
+          price = o.lmtPrice;
+          label = `IB ${side} ${qty} @ ${price != null ? fmtIbPrice(sym, price) : "—"}`;
+          color = "#ffb300";
+        } else if (o.orderType === "STP") {
+          price = o.auxPrice;
+          label = `IB ${side} STOP ${qty} @ ${price != null ? fmtIbPrice(sym, price) : "—"}`;
+          color = "#ffb300";
+        } else {
+          continue; // a working MKT entry has no line price; the position line appears once filled
+        }
+      } else if (o.orderType === "STP") {
+        price = o.auxPrice;
+        label = `IB SL ${side} ${qty} @ ${price != null ? fmtIbPrice(sym, price) : "—"}`;
+        color = "#ef5350";
+      } else {
+        price = o.lmtPrice;
+        label = `IB TP ${side} ${qty} @ ${price != null ? fmtIbPrice(sym, price) : "—"}`;
+        color = "#26a69a";
+      }
+      if (price == null || !Number.isFinite(price) || price <= 0) continue;
+      lines.push({ price, label, color, dash });
+    }
+    if (!lines.length) return;
+
+    const { left, right, top, priceH } = dctx;
+    const bottom = top + priceH;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+    ctx.clip();
+    ctx.font = "10px -apple-system, 'Segoe UI', Roboto, sans-serif";
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    for (const ln of lines) {
+      const y = dctx.priceToY(ln.price);
+      if (y < top - 1 || y > bottom + 1) continue;
+      ctx.strokeStyle = ln.color;
+      ctx.globalAlpha = 0.9;
+      ctx.lineWidth = 1;
+      ctx.setLineDash(ln.dash);
+      ctx.beginPath();
+      ctx.moveTo(left, y);
+      ctx.lineTo(right, y);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 1;
+      const pillH = 15;
+      const pillW = ctx.measureText(ln.label).width + 10;
+      const px = left + 3;
+      const py = Math.min(bottom - pillH - 1, Math.max(top + 1, y - pillH / 2));
+      ctx.fillStyle = ln.color;
+      ctx.fillRect(px, py, pillW, pillH);
+      ctx.fillStyle = "#07101c";
+      ctx.fillText(ln.label, px + 5, py + pillH / 2 + 0.5);
+    }
+    ctx.restore();
+  }
+
+  /** Open the standalone Limit/Stop order ticket for this pane's symbol (USD FX, US stock or crypto). */
+  private openTradeTicket(): void {
+    const sym = this.symbol.toUpperCase();
+    if (!ibExecSymbol(sym)) {
+      toast(IB_EXEC_UNSUPPORTED_MSG, "alert", 6500);
+      return;
+    }
+    const lastCandle = this.candles[this.candles.length - 1];
+    const lastPrice = lastCandle && Number.isFinite(lastCandle.c) ? lastCandle.c : NaN;
+    openIbSimpleOrderModal({
+      symbol: sym,
+      action: "BUY",
+      orderType: "LMT",
+      price: Number.isFinite(lastPrice) && lastPrice > 0 ? lastPrice : NaN,
+      onPlaced: () => { void refreshIbOrders(); },
+    });
+  }
+
+  // ── bar replay (forex backtest, virtual money only) ──────────────────────
+  private syncReplayBtn(): void {
+    const btn = this.replayBtn;
+    if (!btn) return;
+    const sym = this.symbol.toUpperCase();
+    const supported = replaySupported(sym) && this.timeframe !== "1M";
+    btn.hidden = !supported;
+    btn.disabled = this.replayLoading;
+    btn.textContent = this.replay ? "Exit Replay" : this.replayLoading ? "Loading…" : "Replay";
+    btn.classList.toggle("replay-active", !!this.replay);
+    if (supported) {
+      btn.title = this.replay
+        ? "exit bar replay and return to the live chart"
+        : "Bar replay (forex): step through deep history and practise price-action trades with virtual money";
+      btn.setAttribute("aria-label", this.replay ? "exit bar replay" : "start bar replay backtest");
+    }
+  }
+
+  private loadReplaySettings(): ReplaySettings {
+    try {
+      const raw = window.localStorage.getItem(REPLAY_SETTINGS_KEY);
+      if (raw) return clampReplaySettings(JSON.parse(raw) as Partial<ReplaySettings>);
+    } catch { /* storage blocked or corrupt — fall back to defaults */ }
+    return clampReplaySettings(DEFAULT_REPLAY_SETTINGS);
+  }
+
+  private saveReplaySettings(s: ReplaySettings): void {
+    try { window.localStorage.setItem(REPLAY_SETTINGS_KEY, JSON.stringify(s)); } catch { /* ignore */ }
+  }
+
+  /** Playback speed (ms per bar), snapped to the nearest preset; works without a replay too. */
+  private loadReplaySpeed(): number {
+    try {
+      const n = Number(window.localStorage.getItem(REPLAY_SPEED_KEY));
+      if (Number.isFinite(n) && n > 0) {
+        return REPLAY_SPEEDS.reduce((best, o) => (Math.abs(o.ms - n) < Math.abs(best - n) ? o.ms : best), REPLAY_SPEED_DEFAULT);
+      }
+    } catch { /* storage blocked — default */ }
+    return REPLAY_SPEED_DEFAULT;
+  }
+
+  private saveReplaySpeed(ms: number): void {
+    try { window.localStorage.setItem(REPLAY_SPEED_KEY, String(ms)); } catch { /* ignore */ }
+  }
+
+  /** Fetch deep IB history for this pane and switch it into replay mode. */
+  private async toggleReplay(): Promise<void> {
+    if (this.replay) { this.exitReplay(); return; }
+    if (this.replayLoading) return;
+    const sym = this.symbol.toUpperCase();
+    const tf = this.timeframe;
+    if (!replaySupported(sym)) {
+      toast("Bar replay supports USD-leg FX pairs: EURUSD=X, GBPUSD=X, USDJPY=X, AUDUSD=X, USDCAD=X, NZDUSD=X.", "alert", 6500);
+      return;
+    }
+    if (tf === "1M") {
+      toast("Bar replay covers timeframes from 1m to 1W (not monthly).", "alert", 5000);
+      return;
+    }
+    this.replayLoading = true;
+    this.renderIbStrip();
+    this.cb.onStatus(`Fetching deep IB history for ${sym} ${tf} replay… first run can take ~15-30s, then it is cached`);
+    try {
+      const full = await loadIbDeepHistory(sym, tf);
+      if (sym !== this.symbol.toUpperCase() || tf !== this.timeframe) return;
+      if (full.length < 60) throw new Error(`only ${full.length} bars returned (need at least 60)`);
+      this.closeLiveFeed();
+      this.stopYahooPoll();
+      this.stopIbPoll();
+      const settings = this.loadReplaySettings();
+      // Start near the end: all older bars are context history, the last 500
+      // bars are hidden and revealed one by one while replaying.
+      const startIdx = Math.max(40, full.length - 500);
+      const rp = createReplayState(sym, tf, full, settings, startIdx);
+      rp.msPerBar = this.loadReplaySpeed();
+      this.replay = rp;
+      this.replaySettings = rp.settings;
+      markReplayActive(sym);
+      // historical bars have no live countdown — clear the header chip right away
+      this.countdownEl.textContent = "";
+      this.countdownEl.classList.remove("closed");
+      this.buildReplayBarDom();
+      this.replayBarEl.hidden = false;
+      this.visibleBars = Math.min(140, Math.max(MIN_VISIBLE_BARS, startIdx + 1));
+      this.defaultVisibleBars = this.visibleBars;
+      this.priceZoom = 1;
+      this.priceOffset = 0;
+      this.fxLiveOnly = false;
+      this.flatBase = null;
+      this.fxBuckets.clear();
+      this.fxSeenV.clear();
+      this.candles = full.slice(0, rp.idx + 1);
+      this.offsetBars = 0;
+      this.futureBars = DEFAULT_FUTURE_BARS;
+      this.recomputeIndicators();
+      this.syncReplayUi();
+      this.renderIbStrip();
+      this.requestFitAndDraw();
+      this.cb.onStatus(`REPLAY ${sym} ${tf} · ${full.length} bars loaded · ${full.length - rp.idx - 1} bars ahead · virtual trades only, no orders sent`);
+    } catch (err) {
+      if (this.replay && this.replay.symbol === sym) this.clearReplayState();
+      toast(`Replay history failed: ${(err as Error).message}`, "alert", 7000);
+      this.cb.onStatus(`Replay failed: ${(err as Error).message.slice(0, 140)}`);
+    } finally {
+      this.replayLoading = false;
+      this.renderIbStrip();
+    }
+  }
+
+  private exitReplay(): void {
+    if (!this.replay) return;
+    this.clearReplayState();
+    this.candles = [];
+    this.cb.onStatus("Replay ended — loading the live chart…");
+    void this.load();
+  }
+
+  /** Leave replay mode (also called when symbol/timeframe changes or on dispose). */
+  private clearReplayState(): void {
+    if (this.replayTimer !== null) { window.clearInterval(this.replayTimer); this.replayTimer = null; }
+    const rp = this.replay;
+    if (rp) {
+      rp.playing = false;
+      this.replay = null;
+      unmarkReplayActive(rp.symbol);
+    }
+    if (this.replayBarEl) {
+      this.replayBarEl.hidden = true;
+      this.replayBarEl.replaceChildren();
+      this.replayBarEl.classList.remove("folded");
+    }
+    this.syncReplayBtn();
+    if (rp) this.renderIbStrip();
+  }
+
+  private buildReplayBarDom(): void {
+    const s = this.replay?.settings ?? this.replaySettings;
+    const num = (v: number): string => (Number.isFinite(v) ? String(v) : "0");
+    this.replayBarEl.classList.remove("folded");
+    this.replayBarEl.innerHTML = `
+      <div class="replay-row replay-head">
+        <span class="replay-badge">REPLAY</span>
+        <span class="replay-pos"></span>
+        <button type="button" data-a="back10" title="rewind 10 bars">«10</button>
+        <button type="button" data-a="back1" title="rewind 1 bar">‹</button>
+        <button type="button" data-a="play" class="primary" title="play / pause">▶ Play</button>
+        <button type="button" data-a="fwd1" title="step forward 1 bar">›</button>
+        <button type="button" data-a="fwd10" title="step forward 10 bars">10»</button>
+        <select data-r="speed" title="playback speed — time per revealed candle">
+${REPLAY_SPEEDS.map((o) => `          <option value="${o.ms}">${o.label}</option>`).join("\n")}
+        </select>
+        <button type="button" data-a="reset" title="restart replay from the first replayed bar">⟲ Reset</button>
+        <button type="button" data-a="fold" title="collapse / expand replay controls">▾</button>
+        <button type="button" data-a="exit" class="danger" title="exit replay and return to the live chart">Exit</button>
+      </div>
+      <div class="replay-row replay-trade">
+        <button type="button" data-a="buy" class="buy" title="virtual market buy at this bar's close (ask)">Buy</button>
+        <button type="button" data-a="sell" class="sell" title="virtual market sell at this bar's close (bid)">Sell</button>
+        <button type="button" data-a="close" class="close" title="close the open virtual trade at this bar's close">Close</button>
+        <label title="standard lots per trade (0.01 = micro lot = 1,000 units)">Lots <input data-r="lots" type="number" min="0.01" max="100" step="0.01" inputmode="decimal" value="${num(s.lots)}"></label>
+        <label title="stop-loss distance from the entry fill in pips (0 = no stop)">SL pips <input data-r="sl" type="number" min="0" max="5000" step="1" inputmode="decimal" value="${num(s.stopPips)}"></label>
+        <label title="take-profit distance from the entry fill in pips (0 = no target)">TP pips <input data-r="tp" type="number" min="0" max="5000" step="1" inputmode="decimal" value="${num(s.targetPips)}"></label>
+        <label title="spread in pips — half paid on entry, half on exit">Spread <input data-r="spread" type="number" min="0" max="50" step="0.1" inputmode="decimal" value="${num(s.spreadPips)}"></label>
+        <label title="round-turn commission in USD per standard lot">Comm $/lot <input data-r="comm" type="number" min="0" max="500" step="0.5" inputmode="decimal" value="${num(s.commissionPerLot)}"></label>
+      </div>
+      <div class="replay-row replay-stats"></div>
+    `;
+    const speedSel = this.replayBarEl.querySelector('select[data-r="speed"]') as HTMLSelectElement | null;
+    if (speedSel) speedSel.value = String(this.replay?.msPerBar ?? REPLAY_SPEED_DEFAULT);
+  }
+
+  private writeReplayInputs(s: ReplaySettings): void {
+    const set = (sel: string, v: number): void => {
+      const el = this.replayBarEl.querySelector(sel) as HTMLInputElement | null;
+      if (el) el.value = String(v);
+    };
+    set('[data-r="lots"]', s.lots);
+    set('[data-r="sl"]', s.stopPips);
+    set('[data-r="tp"]', s.targetPips);
+    set('[data-r="spread"]', s.spreadPips);
+    set('[data-r="comm"]', s.commissionPerLot);
+  }
+
+  private readReplaySettingsFromInputs(rp: ReplayState): ReplaySettings {
+    const read = (sel: string, fb: number): number => {
+      const el = this.replayBarEl.querySelector(sel) as HTMLInputElement | null;
+      const n = el ? Number(el.value) : NaN;
+      return Number.isFinite(n) ? n : fb;
+    };
+    return clampReplaySettings({
+      ...rp.settings,
+      lots: read('[data-r="lots"]', rp.settings.lots),
+      stopPips: read('[data-r="sl"]', rp.settings.stopPips),
+      targetPips: read('[data-r="tp"]', rp.settings.targetPips),
+      spreadPips: read('[data-r="spread"]', rp.settings.spreadPips),
+      commissionPerLot: read('[data-r="comm"]', rp.settings.commissionPerLot),
+    });
+  }
+
+  private applyReplaySettingsFromInputs(): void {
+    const rp = this.replay;
+    if (!rp) return;
+    const s = this.readReplaySettingsFromInputs(rp);
+    rp.settings = s;
+    this.replaySettings = s;
+    this.writeReplayInputs(s);
+    this.saveReplaySettings(s);
+    this.syncReplayUi();
+  }
+
+  private onReplaySpeedChange(ms: number): void {
+    const rp = this.replay;
+    if (!rp) return;
+    const wanted = Number.isFinite(ms) && ms > 0 ? ms : REPLAY_SPEED_DEFAULT;
+    const val = REPLAY_SPEEDS.reduce((best, o) => (Math.abs(o.ms - wanted) < Math.abs(best - wanted) ? o.ms : best), REPLAY_SPEED_DEFAULT);
+    rp.msPerBar = val;
+    this.saveReplaySpeed(val);
+    const sel = this.replayBarEl.querySelector('select[data-r="speed"]') as HTMLSelectElement | null;
+    if (sel && sel.value !== String(val)) sel.value = String(val);
+    if (rp.playing) this.startReplayPlay();
+  }
+
+  private syncReplayUi(): void {
+    const rp = this.replay;
+    const bar = this.replayBarEl;
+    if (!rp || !bar || bar.hidden) return;
+    const last = rp.full[rp.idx];
+    const posEl = bar.querySelector(".replay-pos");
+    if (posEl) {
+      const intraday = ["1m", "5m", "15m", "30m", "1h", "4h"].includes(rp.tf);
+      const stamp = last
+        ? `${formatChartDate(last.t, { year: "numeric", month: "short", day: "numeric" })}${intraday ? ` ${formatChartTime(last.t)}` : ""}`
+        : "—";
+      posEl.textContent = `${rp.symbol} ${rp.tf} · ${stamp} · bar ${rp.idx + 1}/${rp.full.length}`;
+    }
+    const playBtn = bar.querySelector('button[data-a="play"]') as HTMLButtonElement | null;
+    if (playBtn) playBtn.textContent = rp.playing ? "⏸ Pause" : "▶ Play";
+    const buyBtn = bar.querySelector('button[data-a="buy"]') as HTMLButtonElement | null;
+    const sellBtn = bar.querySelector('button[data-a="sell"]') as HTMLButtonElement | null;
+    const closeBtn = bar.querySelector('button[data-a="close"]') as HTMLButtonElement | null;
+    if (buyBtn) buyBtn.disabled = !!rp.position;
+    if (sellBtn) sellBtn.disabled = !!rp.position;
+    if (closeBtn) closeBtn.disabled = !rp.position;
+    const statsEl = bar.querySelector(".replay-stats");
+    if (statsEl) {
+      const st = replayStats(rp);
+      const cls = st.netPnl >= 0 ? "up" : "down";
+      const pf = st.profitFactor == null ? (st.grossProfit > 0 ? "∞" : "—") : st.profitFactor.toFixed(2);
+      const parts: string[] = [];
+      parts.push(`Equity <b>${fmtReplayUsd(st.equity, false)}</b>`);
+      parts.push(`Net <b class="${cls}">${fmtReplayUsd(st.netPnl)}</b>`);
+      parts.push(`Trades <b>${st.trades}</b> (${st.wins}W/${st.losses}L${st.trades ? ` · ${Math.round(st.winRate * 100)}%` : ""})`);
+      parts.push(`PF <b>${pf}</b>`);
+      parts.push(`Max DD <b class="down">${fmtReplayUsd(-st.maxDrawdown)}</b>`);
+      parts.push(`Pips <b class="${st.totalPips >= 0 ? "up" : "down"}">${st.totalPips >= 0 ? "+" : ""}${st.totalPips.toFixed(1)}</b>`);
+      let html = parts.map((p) => `<span>${p}</span>`).join("");
+      const pos = rp.position;
+      if (pos) {
+        html += `<div class="replay-event">OPEN ${pos.side === "buy" ? "LONG" : "SHORT"} ${pos.lots.toFixed(2)} lots @ ${fmtReplayPrice(rp.symbol, pos.entryPrice)}`
+          + `${pos.stop != null ? ` · SL ${fmtReplayPrice(rp.symbol, pos.stop)}` : ""}`
+          + `${pos.target != null ? ` · TP ${fmtReplayPrice(rp.symbol, pos.target)}` : ""}`
+          + ` · uPnL <b class="${st.unrealized >= 0 ? "up" : "down"}">${fmtReplayUsd(st.unrealized)}</b></div>`;
+      }
+      if (rp.lastEvent) html += `<div class="replay-event">${rp.lastEvent}</div>`;
+      statsEl.innerHTML = html;
+    }
+  }
+
+  private applyReplayView(): void {
+    const rp = this.replay;
+    if (!rp) return;
+    this.candles = rp.full.slice(0, rp.idx + 1);
+    this.offsetBars = 0;
+    this.futureBars = DEFAULT_FUTURE_BARS;
+    this.recomputeIndicators();
+    this.syncReplayUi();
+    this.draw();
+  }
+
+  private stopReplayTimer(): void {
+    if (this.replayTimer !== null) {
+      window.clearInterval(this.replayTimer);
+      this.replayTimer = null;
+    }
+    if (this.replay) this.replay.playing = false;
+  }
+
+  private startReplayPlay(): void {
+    const rp = this.replay;
+    if (!rp) return;
+    if (rp.idx >= rp.full.length - 1) {
+      toast("End of replay history — press Reset to replay again.", "info", 2400);
+      return;
+    }
+    this.stopReplayTimer();
+    rp.playing = true;
+    this.replayTimer = window.setInterval(() => {
+      const st = this.replay;
+      if (!st) { this.stopReplayTimer(); return; }
+      if (st.idx >= st.full.length - 1) {
+        this.stopReplayTimer();
+        this.syncReplayUi();
+        this.cb.onStatus(`REPLAY reached the last bar (${st.full.length}) — Reset to replay again.`);
+        return;
+      }
+      this.replayStep(1);
+    }, Math.max(20, rp.msPerBar));
+    this.syncReplayUi();
+  }
+
+  private replayStep(n: number): void {
+    const rp = this.replay;
+    if (!rp) return;
+    let moved = 0;
+    let closed: string | null = null;
+    for (let i = 0; i < n; i++) {
+      if (!advanceReplay(rp)) break;
+      moved++;
+    }
+    if (!moved) {
+      this.syncReplayUi();
+      return;
+    }
+    if (rp.lastEvent && /^(SL|TP)/.test(rp.lastEvent)) closed = rp.lastEvent;
+    this.applyReplayView();
+    if (closed) this.cb.onStatus(`REPLAY ${closed}`);
+  }
+
+  private onReplayAction(act: string): void {
+    const rp = this.replay;
+    if (!rp) return;
+    if (act === "exit") { this.exitReplay(); return; }
+    if (act === "fold") {
+      const folded = this.replayBarEl.classList.toggle("folded");
+      const b = this.replayBarEl.querySelector('button[data-a="fold"]');
+      if (b) b.textContent = folded ? "▴" : "▾";
+      return;
+    }
+    if (act === "play") {
+      if (rp.playing) { this.stopReplayTimer(); this.syncReplayUi(); }
+      else this.startReplayPlay();
+      return;
+    }
+    if (act === "fwd1" || act === "fwd10") {
+      this.stopReplayTimer();
+      this.replayStep(act === "fwd10" ? 10 : 1);
+      return;
+    }
+    if (act === "back1" || act === "back10") {
+      this.stopReplayTimer();
+      const ok = rewindReplay(rp, act === "back10" ? 10 : 1);
+      if (!ok) toast("Close the open replay trade before rewinding past its entry.", "info", 2600);
+      this.applyReplayView();
+      return;
+    }
+    if (act === "reset") {
+      this.stopReplayTimer();
+      const fresh = createReplayState(rp.symbol, rp.tf, rp.full, this.readReplaySettingsFromInputs(rp), rp.startIdx);
+      fresh.msPerBar = rp.msPerBar;
+      this.replay = fresh;
+      this.replaySettings = fresh.settings;
+      this.applyReplayView();
+      this.cb.onStatus(`REPLAY reset · ${fresh.full.length} bars loaded · ${fresh.full.length - fresh.idx - 1} bars ahead`);
+      return;
+    }
+    if (act === "buy" || act === "sell") {
+      const s = this.readReplaySettingsFromInputs(rp);
+      rp.settings = s;
+      this.replaySettings = s;
+      this.writeReplayInputs(s);
+      this.saveReplaySettings(s);
+      const t = openReplayTrade(rp, act === "buy" ? "buy" : "sell");
+      if (!t) { toast("A replay trade is already open — close it first.", "info", 2200); return; }
+      this.applyReplayView();
+      this.cb.onStatus(`REPLAY ${t.side === "buy" ? "BUY" : "SELL"} ${t.lots.toFixed(2)} lots @ ${fmtReplayPrice(rp.symbol, t.entryPrice)} · virtual trade, no order sent`);
+      return;
+    }
+    if (act === "close") {
+      const t = closeReplayTrade(rp, "manual");
+      if (!t) return;
+      this.applyReplayView();
+      if (rp.lastEvent) this.cb.onStatus(`REPLAY ${rp.lastEvent}`);
+      return;
+    }
+  }
+
+  /** Virtual replay trade markers, open-position levels and a REPLAY watermark. */
+  private drawReplayOverlay(ctx: CanvasRenderingContext2D, dctx: DrawCtx): void {
+    const rp = this.replay;
+    if (!rp) return;
+    const { left, right, top, priceH, slice } = dctx;
+    const bottom = top + priceH;
+    if (!slice.length) return;
+    const visFrom = slice[0].t;
+    const visTo = slice[slice.length - 1].t;
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(left, top, Math.max(0, right - left), Math.max(0, bottom - top));
+    ctx.clip();
+    ctx.font = "10px -apple-system, 'Segoe UI', Roboto, sans-serif";
+    ctx.textBaseline = "middle";
+
+    // vertical marker on the bar where this backtest starts
+    const startBar = rp.full[rp.startIdx];
+    if (startBar) {
+      const sx = dctx.timeToX(startBar.t);
+      if (sx >= left - 1 && sx <= right + 1) {
+        ctx.save();
+        ctx.strokeStyle = "#ffd166";
+        ctx.globalAlpha = 0.8;
+        ctx.lineWidth = 1.5;
+        ctx.setLineDash([4, 4]);
+        ctx.beginPath();
+        ctx.moveTo(sx, top);
+        ctx.lineTo(sx, bottom);
+        ctx.stroke();
+        ctx.restore();
+        // label flag at the head of the line; if it would sit over the
+        // top-left REPLAY watermark, drop it one row so the watermark stays readable
+        const label = "REPLAY START";
+        ctx.save();
+        ctx.font = "700 9px -apple-system, 'Segoe UI', Roboto, sans-serif";
+        const tw = ctx.measureText(label).width + 12;
+        const lx = Math.min(right - tw - 2, Math.max(left + 2, sx - tw / 2));
+        ctx.font = "10px -apple-system, 'Segoe UI', Roboto, sans-serif";
+        const wmText = `REPLAY · bar ${rp.idx + 1}/${rp.full.length} · ${rp.playing ? "PLAYING" : "PAUSED"}`;
+        const wmRight = left + 4 + ctx.measureText(wmText).width + 12;
+        const ly = lx < wmRight + 6 && lx + tw > left + 4 ? top + 22 : top + 2;
+        ctx.font = "700 9px -apple-system, 'Segoe UI', Roboto, sans-serif";
+        const px = Math.min(lx + tw - 8, Math.max(lx + 8, sx));
+        ctx.fillStyle = "#ffd166";
+        ctx.beginPath();
+        ctx.moveTo(px - 4, ly + 16);
+        ctx.lineTo(px + 4, ly + 16);
+        ctx.lineTo(px, ly + 21);
+        ctx.closePath();
+        ctx.fill();
+        ctx.fillRect(lx, ly, tw, 16);
+        ctx.fillStyle = "#07101c";
+        ctx.textAlign = "left";
+        ctx.fillText(label, lx + 6, ly + 8.5);
+        ctx.restore();
+      }
+    }
+
+    for (const t of rp.trades) {
+      if (t.exitTime == null || t.exitPrice == null) continue;
+      if (t.exitTime < visFrom || t.entryTime > visTo) continue;
+      const x1 = dctx.timeToX(t.entryTime);
+      const y1 = dctx.priceToY(t.entryPrice);
+      const x2 = dctx.timeToX(t.exitTime);
+      const y2 = dctx.priceToY(t.exitPrice);
+      const win = (t.pnl ?? 0) >= 0;
+      const resCol = win ? "#26a69a" : "#ef5350";
+      ctx.save();
+      ctx.strokeStyle = resCol;
+      ctx.globalAlpha = 0.5;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 3]);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+      ctx.restore();
+      // entry arrow: up triangle below the fill for buys, down triangle above for sells
+      ctx.save();
+      ctx.fillStyle = t.side === "buy" ? "#26a69a" : "#ef5350";
+      ctx.strokeStyle = "rgba(0,0,0,0.55)";
+      ctx.lineWidth = 1;
+      ctx.beginPath();
+      if (t.side === "buy") {
+        ctx.moveTo(x1, y1 + 4);
+        ctx.lineTo(x1 - 5, y1 + 13);
+        ctx.lineTo(x1 + 5, y1 + 13);
+      } else {
+        ctx.moveTo(x1, y1 - 4);
+        ctx.lineTo(x1 - 5, y1 - 13);
+        ctx.lineTo(x1 + 5, y1 - 13);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+      // exit dot + P&L label
+      ctx.fillStyle = resCol;
+      ctx.beginPath();
+      ctx.arc(x2, y2, 3.5, 0, Math.PI * 2);
+      ctx.fill();
+      if (x2 >= left + 2 && x2 <= right - 2) {
+        const tag = t.reason === "stop" ? "SL" : t.reason === "target" ? "TP" : "CLOSE";
+        const label = `${fmtReplayUsd(t.pnl ?? 0)} · ${tag}`;
+        const tw = ctx.measureText(label).width + 8;
+        const lx = Math.min(right - tw - 2, Math.max(left + 2, x2 - tw / 2));
+        const ly = t.side === "buy" ? Math.max(top + 2, y2 - 24) : Math.min(bottom - 16, y2 + 8);
+        ctx.fillStyle = "rgba(10, 15, 25, 0.84)";
+        ctx.fillRect(lx, ly, tw, 14);
+        ctx.fillStyle = resCol;
+        ctx.textAlign = "left";
+        ctx.fillText(label, lx + 4, ly + 7.5);
+      }
+    }
+
+    const pos = rp.position;
+    if (pos) {
+      const lines: { price: number; label: string; color: string; dash: number[] }[] = [
+        {
+          price: pos.entryPrice,
+          label: `REPLAY ${pos.side === "buy" ? "LONG" : "SHORT"} ${pos.lots.toFixed(2)} @ ${fmtReplayPrice(rp.symbol, pos.entryPrice)}`,
+          color: "#ffb300",
+          dash: [],
+        },
+      ];
+      if (pos.stop != null) {
+        lines.push({
+          price: pos.stop,
+          label: `REPLAY SL ${fmtReplayPrice(rp.symbol, pos.stop)} (${rp.settings.stopPips}p)`,
+          color: "#ef5350",
+          dash: [5, 4],
+        });
+      }
+      if (pos.target != null) {
+        lines.push({
+          price: pos.target,
+          label: `REPLAY TP ${fmtReplayPrice(rp.symbol, pos.target)} (${rp.settings.targetPips}p)`,
+          color: "#26a69a",
+          dash: [5, 4],
+        });
+      }
+      for (const ln of lines) {
+        const y = dctx.priceToY(ln.price);
+        if (y < top - 1 || y > bottom + 1) continue;
+        ctx.strokeStyle = ln.color;
+        ctx.lineWidth = 1;
+        ctx.setLineDash(ln.dash);
+        ctx.beginPath();
+        ctx.moveTo(left, y);
+        ctx.lineTo(right, y);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        const w = ctx.measureText(ln.label).width + 10;
+        const ly = Math.min(bottom - 15, Math.max(top + 1, y - 15));
+        ctx.fillStyle = ln.color;
+        ctx.fillRect(right - w - 2, ly, w, 14);
+        ctx.fillStyle = "#07101c";
+        ctx.textAlign = "left";
+        ctx.fillText(ln.label, right - w + 3, ly + 7.5);
+      }
+    }
+
+    // replay watermark inside the plot
+    const head = `REPLAY · bar ${rp.idx + 1}/${rp.full.length} · ${rp.playing ? "PLAYING" : "PAUSED"}`;
+    const hw = ctx.measureText(head).width + 12;
+    ctx.fillStyle = "rgba(13, 18, 30, 0.84)";
+    ctx.fillRect(left + 4, top + 2, hw, 16);
+    ctx.fillStyle = "#ffd166";
+    ctx.textAlign = "left";
+    ctx.fillText(head, left + 10, top + 10.5);
+    ctx.restore();
+  }
+
+  /** Compact DOM strip with this pair's working IBKR orders, position and Cancel/Flatten actions. */
+  private renderIbStrip(): void {
+    if (!this.ibStripEl) return;
+    this.syncReplayBtn();
+    const sym = this.symbol.toUpperCase();
+    const hideStrip = (): void => {
+      if (!this.ibStripEl.hidden) {
+        this.ibStripEl.hidden = true;
+        this.ibStripEl.replaceChildren();
+      }
+      this.ibStripKey = "";
+    };
+    // Replay works on historical bars, so real IBKR order actions are hidden.
+    if (this.replay || this.replayLoading) {
+      if (this.tradeBtn) this.tradeBtn.hidden = true;
+      hideStrip();
+      return;
+    }
+    if (!ibExecSymbol(sym)) {
+      if (this.tradeBtn) this.tradeBtn.hidden = true;
+      hideStrip();
+      return;
+    }
+
+    const snap = getIbOrdersSnapshot();
+    // Keep the Trade ticket reachable even while the gateway is reconnecting:
+    // the ticket itself reports the live connection state and blocks submission offline.
+    if (this.tradeBtn) this.tradeBtn.hidden = false;
+    const orders = snap.orders
+      .filter((o) => o.symbol === sym && ibWorkingStatus(o.status))
+      .sort((a, b) => a.orderId - b.orderId);
+    const heldPositions = snap.positions.filter((p) => p.symbol === sym && p.position !== 0);
+    const totalPos = heldPositions.reduce((sum, p) => sum + p.position, 0);
+    if (!orders.length && totalPos === 0) { hideStrip(); return; }
+
+    const key = JSON.stringify({
+      mode: snap.mode, port: snap.port, account: snap.account, connected: snap.connected,
+      o: orders.map((o) => [o.orderId, o.status, o.filled, o.remaining, o.totalQuantity, o.lmtPrice, o.auxPrice]),
+      p: totalPos ? [totalPos, heldPositions[0]?.avgCost ?? 0] : null,
+    });
+    if (key === this.ibStripKey) { this.ibStripEl.hidden = false; return; }
+    this.ibStripKey = key;
+    this.ibStripEl.replaceChildren();
+
+    const headEl = document.createElement("div");
+    headEl.className = "ib-strip-head";
+    const badge = document.createElement("span");
+    const isLive = snap.mode === "live";
+    badge.className = `ib-strip-badge ${isLive ? "live" : "paper"}`;
+    badge.textContent = isLive ? `LIVE ${snap.port}` : `PAPER ${snap.port}`;
+    const title = document.createElement("span");
+    title.className = "ib-strip-title";
+    title.textContent = `IBKR ${sym}${snap.account ? ` · ${snap.account}` : ""}${snap.connected ? "" : " · gateway offline"}`;
+    headEl.append(badge, title);
+    this.ibStripEl.append(headEl);
+
+    for (const o of orders) {
+      const row = document.createElement("div");
+      row.className = "ib-strip-row";
+      const side = document.createElement("span");
+      side.className = `ib-strip-side ${o.action === "BUY" ? "buy" : "sell"}`;
+      const role = o.parentId > 0
+        ? (o.orderType === "STP" ? "SL" : "TP")
+        : (o.orderType === "MKT" ? "ENTRY" : (o.orderType === "STP" ? "STOP" : "LIMIT"));
+      side.textContent = `${role} ${o.action}`;
+      const detail = document.createElement("span");
+      detail.className = "ib-strip-detail";
+      const px = o.orderType === "STP" ? o.auxPrice : o.lmtPrice;
+      const priceTxt = px != null && Number.isFinite(px) ? ` @ ${fmtIbPrice(sym, px)}` : "";
+      detail.textContent = `${fmtIbQty(sym, o.totalQuantity)}${priceTxt}`;
+      const st = document.createElement("span");
+      st.className = "ib-strip-status";
+      st.textContent = o.filled > 0 && o.remaining > 0
+        ? `${o.status} ${fmtIbQty(sym, o.filled)}/${fmtIbQty(sym, o.totalQuantity)}`
+        : o.status;
+      row.append(side, detail, st);
+      this.ibStripEl.append(row);
+    }
+    if (totalPos !== 0) {
+      const row = document.createElement("div");
+      row.className = "ib-strip-row ib-strip-pos";
+      const side = document.createElement("span");
+      side.className = `ib-strip-side ${totalPos > 0 ? "buy" : "sell"}`;
+      side.textContent = totalPos > 0 ? "LONG" : "SHORT";
+      const detail = document.createElement("span");
+      detail.className = "ib-strip-detail";
+      detail.textContent = `${fmtIbQty(sym, Math.abs(totalPos))} @ ${fmtIbPrice(sym, heldPositions[0]?.avgCost ?? 0)}`;
+      row.append(side, detail);
+      this.ibStripEl.append(row);
+    }
+
+    const actions = document.createElement("div");
+    actions.className = "ib-strip-actions";
+    if (orders.length) {
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.className = "ib-strip-btn";
+      cancelBtn.textContent = "Cancel orders";
+      cancelBtn.disabled = !snap.connected;
+      cancelBtn.addEventListener("click", () => {
+        cancelBtn.disabled = true;
+        void (async () => {
+          try {
+            await cancelIbOrders({ symbol: sym });
+          } catch (err) {
+            toast(`IBKR cancel failed: ${err instanceof Error ? err.message : String(err)}`, "alert", 6500);
+          } finally {
+            cancelBtn.disabled = false;
+            void refreshIbOrders();
+          }
+        })();
+      });
+      actions.append(cancelBtn);
+    }
+    if (totalPos !== 0) {
+      const flatBtn = document.createElement("button");
+      flatBtn.type = "button";
+      flatBtn.className = "ib-strip-btn danger";
+      flatBtn.textContent = "Flatten";
+      flatBtn.disabled = !snap.connected;
+      flatBtn.addEventListener("click", () => {
+        const qtyUnit = ibExecSymbol(sym)?.kind === "stock" ? "shares" : "units";
+        const msg = `Flatten ${sym}?\n\nThis cancels working IBKR orders on ${sym} and sends a market order to close ${fmtIbQty(sym, Math.abs(totalPos))} ${qtyUnit}.`;
+        if (!window.confirm(msg)) return;
+        flatBtn.disabled = true;
+        flatBtn.textContent = "Flattening…";
+        void (async () => {
+          try {
+            const res = await flattenIbSymbol(sym);
+            const note = res.note ? ` (${res.note})` : "";
+            const qtyUnit = ibExecSymbol(sym)?.kind === "stock" ? "shares" : "units";
+            toast(
+              res.closedQuantity
+                ? `IBKR flatten ${sym}: closing ${fmtIbQty(sym, res.closedQuantity)} ${qtyUnit} at market${note}`
+                : `IBKR flatten ${sym}: nothing to close${note}`,
+              "info",
+              6500,
+            );
+          } catch (err) {
+            toast(`IBKR flatten failed: ${err instanceof Error ? err.message : String(err)}`, "alert", 8000);
+          } finally {
+            flatBtn.disabled = false;
+            flatBtn.textContent = "Flatten";
+            void refreshIbOrders();
+          }
+        })();
+      });
+      actions.append(flatBtn);
+    }
+    if (actions.childElementCount) this.ibStripEl.append(actions);
+    this.ibStripEl.hidden = false;
+  }
+
   private draw(): void {
     const ctx = this.ctx;
-    const P = this.matrixMode ? matrixPalette() : palette();
+    const P = withCandleOverride(this.matrixMode ? matrixPalette() : palette(), this.candleColors);
     this.syncHscroll();
     const { w: W, h: H } = this.canvasBox();
     ctx.fillStyle = P.panel;
@@ -1843,7 +3291,7 @@ export class ChartPane {
     // active oscillator indicators get their own stacked strips below the price
     const oscDefs = this.activeIds
       .map((id) => indicatorById.get(id))
-      .filter((d): d is IndicatorDef => !!d && d.kind === "oscillator");
+      .filter((d): d is IndicatorDef => !!d && d.kind === "oscillator" && !this.hiddenIds.has(d.id));
     const oscGap = 4;
     // keep at least ~70px for the candles even when several oscillators are on
     const oscBudget = Math.max(0, H - bottom - top - 70 - volH - (volH ? 6 : 0) - 12);
@@ -1888,12 +3336,16 @@ export class ChartPane {
 
     // Fixed Range Volume Profile sits behind the candles, like TradingView
     for (const id of this.activeIds) {
+      if (this.hiddenIds.has(id)) continue;
       const def = indicatorById.get(id);
       const out = this.outputs.get(id);
       if (def?.id === "volprofile" && out?.profile) {
         this.drawVolumeProfile(ctx, out.profile, top, priceBot, left, right, yOf);
       }
     }
+
+    // indicator zones (FVG, order blocks, session ranges, breakouts) behind candles
+    this.drawIndicatorZones(ctx);
 
     // candles
     const bodyW = Math.max(2, step * 0.72);
@@ -1931,6 +3383,7 @@ export class ChartPane {
     ctx.rect(left, top, Math.max(0, right - left), Math.max(0, priceBot - top));
     ctx.clip();
     for (const id of this.activeIds) {
+      if (this.hiddenIds.has(id)) continue;
       const def = indicatorById.get(id);
       const out = this.outputs.get(id);
       if (!def || !out || def.kind !== "overlay") continue;
@@ -1956,6 +3409,9 @@ export class ChartPane {
       }
     }
     ctx.restore();
+
+    // centered FVG / order-block / session tags — above candles and overlays
+    this.drawIndicatorZoneLabels(ctx);
 
     // TradingView-style last-price line — tracks the live close across the pane.
     // Every live update path calls draw() (Binance WS, IB poll, Yahoo poll), so
@@ -2149,10 +3605,11 @@ export class ChartPane {
     }
 
     // preview of the in-progress drawing
+    const hasCursor = this.crosshair.x !== null && this.crosshair.y !== null;
     const previewPts: Anchor[] | null =
       this.brushPts && this.brushPts.length > 1 ? this.brushPts
-        : this.pending.length > 0 && this.crosshair.x !== null && this.crosshair.y !== null
-          ? [...this.pending, this.anchorAt(this.crosshair.x, this.crosshair.y)]
+        : this.pending.length > 0
+          ? (hasCursor ? [...this.pending, this.anchorAt(this.crosshair.x!, this.crosshair.y!)] : this.pending.slice())
           : null;
     if (previewPts && previewPts.length > 1) {
       drawShape(
@@ -2168,6 +3625,21 @@ export class ChartPane {
         },
         dctx,
       );
+    }
+    // Always mark the anchors of an in-progress path so the very first tap is
+    // visible even on touch, where no crosshair position is available.
+    if (this.drawTool === "path" && this.pending.length > 0) {
+      ctx.save();
+      ctx.fillStyle = this.strokeColor;
+      for (const a of this.pending) {
+        const px = dctx.timeToX(a.t);
+        const py = dctx.priceToY(a.p);
+        if (px < dctx.left - 6 || px > dctx.right + 6) continue;
+        ctx.beginPath();
+        ctx.arc(px, py, Math.max(3, this.strokeWidth + 1), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
     }
 
     // price-alert levels for this symbol
@@ -2186,6 +3658,12 @@ export class ChartPane {
       ctx.fillText(`🔔 ${fmtPrice(alert.price)}`, right - 4, y - 2);
     }
     ctx.restore();
+
+    // live IBKR trade levels go on top of drawings/alerts and can also paint
+    // their price tags into the right-hand price axis outside the plot clip.
+    this.drawIbOverlay(ctx, dctx);
+    // virtual bar-replay trades / stops / targets (never real orders)
+    this.drawReplayOverlay(ctx, dctx);
 
     // time axis
     ctx.fillStyle = P.axisTextDim;
@@ -2232,7 +3710,7 @@ export class ChartPane {
       const rawIdx = Math.floor((x - left) / stepX);
       const hc = rawIdx >= 0 && rawIdx < slice.length ? slice[rawIdx] : null;
       if (hc) {
-        const label = `O ${hc.o.toFixed(2)}  H ${hc.h.toFixed(2)}  L ${hc.l.toFixed(2)}  C ${hc.c.toFixed(2)}`;
+        const label = `O ${fmtPrice(hc.o)}  H ${fmtPrice(hc.h)}  L ${fmtPrice(hc.l)}  C ${fmtPrice(hc.c)}`;
         ctx.font = FONT_DIM;
         ctx.textAlign = "left"; ctx.textBaseline = "top";
         const tw = ctx.measureText(label).width + 12;
@@ -2298,6 +3776,185 @@ export class ChartPane {
   }
 
   // ─── indicator rendering helpers ───────────────────────────────────
+  /** FVG / order-block / session boxes emitted by indicators, drawn behind candles. */
+  private drawIndicatorZones(ctx: CanvasRenderingContext2D): void {
+    const g = this.geom;
+    if (!g || this.outputs.size === 0) return;
+    const d = this.buildDrawCtx(ctx, g);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(d.left, d.top, d.right - d.left, d.bottom - d.top);
+    ctx.clip();
+
+    for (const id of this.activeIds) {
+      if (this.hiddenIds.has(id)) continue;
+      const zones = this.outputs.get(id)?.zones;
+      if (!zones?.length) continue;
+      for (const z of zones) {
+        if (z.eventId && this.removedBreakoutIds.has(z.eventId)) continue;
+
+        let x1 = d.timeToX(z.fromT);
+        let x2 = z.toT === Infinity ? d.right : d.timeToX(z.toT);
+        if (!Number.isFinite(x1)) x1 = d.left;
+        if (!Number.isFinite(x2)) x2 = d.right;
+        if (x2 < x1) { const tmp = x1; x1 = x2; x2 = tmp; }
+        if (x2 < d.left || x1 > d.right) continue;
+        x1 = Math.max(x1, d.left);
+        x2 = Math.min(x2, d.right);
+        const w = Math.max(1, x2 - x1);
+
+        // Full-height background zones (session backgrounds) use infinite top/bottom
+        let yTop: number, yBot: number;
+        const isFullHeightBg = z.kind === "bg" && !Number.isFinite(z.top) && !Number.isFinite(z.bottom);
+        if (isFullHeightBg) {
+          yTop = d.top;
+          yBot = d.bottom;
+        } else {
+          if (!Number.isFinite(z.top) || !Number.isFinite(z.bottom)) continue;
+          const yA = d.priceToY(z.top);
+          const yB = d.priceToY(z.bottom);
+          yTop = Math.min(yA, yB);
+          yBot = Math.max(yA, yB);
+          if (yBot < d.top || yTop > d.bottom) continue;
+          yTop = Math.max(yTop, d.top);
+          yBot = Math.min(yBot, d.bottom);
+        }
+        const h = Math.max(1, yBot - yTop);
+        const alpha = Math.max(0, Math.min(1, z.alpha ?? 0.16));
+
+        ctx.globalAlpha = alpha;
+        ctx.fillStyle = z.fill ?? z.color;
+        ctx.fillRect(x1, yTop, w, h);
+
+        // Skip border for full-height backgrounds (they span the whole pane)
+        if (!isFullHeightBg) {
+          ctx.globalAlpha = Math.min(1, 0.25 + alpha * 2.5);
+          ctx.strokeStyle = z.border ?? z.color;
+          ctx.lineWidth = 1;
+          if (z.dashed) ctx.setLineDash([4, 3]); else ctx.setLineDash([]);
+          ctx.strokeRect(x1 + 0.5, yTop + 0.5, Math.max(0, w - 1), Math.max(0, h - 1));
+          ctx.setLineDash([]);
+        }
+      }
+    }
+    ctx.restore();
+  }
+
+  /** Centered, high-contrast tags for every indicator box (FVG, OB, sessions).
+   *  Runs after candles so the text always sits on top and stays readable. */
+  private drawIndicatorZoneLabels(ctx: CanvasRenderingContext2D): void {
+    const g = this.geom;
+    if (!g || this.outputs.size === 0) return;
+    const d = this.buildDrawCtx(ctx, g);
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(d.left, d.top, d.right - d.left, d.bottom - d.top);
+    ctx.clip();
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    const placed: { x1: number; y1: number; x2: number; y2: number }[] = [];
+    const fontFor = (size: number): string =>
+      `bold ${size}px -apple-system, 'Segoe UI', Roboto, sans-serif`;
+    const TAG_SIZES = [11, 10, 9, 8, 7];
+
+    for (const id of this.activeIds) {
+      if (this.hiddenIds.has(id)) continue;
+      const zones = this.outputs.get(id)?.zones;
+      if (!zones?.length) continue;
+      for (const z of zones) {
+        if (!z.label) continue;
+        if (z.eventId && this.removedBreakoutIds.has(z.eventId)) continue;
+        if (!Number.isFinite(z.top) || !Number.isFinite(z.bottom)) continue;
+
+        let x1 = d.timeToX(z.fromT);
+        let x2 = z.toT === Infinity ? d.right : d.timeToX(z.toT);
+        if (!Number.isFinite(x1)) x1 = d.left;
+        if (!Number.isFinite(x2)) x2 = d.right;
+        if (x2 < x1) { const tmp = x1; x1 = x2; x2 = tmp; }
+        if (x2 < d.left || x1 > d.right) continue;
+        x1 = Math.max(x1, d.left);
+        x2 = Math.min(x2, d.right);
+        const yA = d.priceToY(z.top);
+        const yB = d.priceToY(z.bottom);
+        let yTop = Math.min(yA, yB);
+        let yBot = Math.max(yA, yB);
+        if (yBot < d.top || yTop > d.bottom) continue;
+        yTop = Math.max(yTop, d.top);
+        yBot = Math.min(yBot, d.bottom);
+
+        const boxW = x2 - x1;
+        const boxH = yBot - yTop;
+        if (boxW < 22 || (boxH < 4 && !z.eventId)) continue;
+
+        const lines = zoneLabelLines(z.label);
+        const compactText = zoneLabelCompact(z.label);
+        // Breakout bands are intentionally thin (±2% of the session range), so
+        // their tag may be taller than the band — it stays centered on the level.
+        const isEventTag = !!z.eventId;
+        // Fit the tag strictly inside the box: shrink the font until it fits.
+        let tagLines: string[] | null = null;
+        let fontSize = 0;
+        let pillW = 0;
+        let pillH = 0;
+        const fit = (candidate: string[]): boolean => {
+          const n = candidate.length;
+          for (const size of TAG_SIZES) {
+            ctx.font = fontFor(size);
+            let maxW = 0;
+            for (const line of candidate) maxW = Math.max(maxW, ctx.measureText(line).width);
+            const w = maxW + 10;
+            const h = size * n + (n - 1) * 3 + 7;
+            const fitsW = w + 2 <= boxW;
+            const fitsH = isEventTag ? true : h + 2 <= boxH;
+            if (fitsW && fitsH) {
+              fontSize = size; pillW = w; pillH = h;
+              return true;
+            }
+          }
+          return false;
+        };
+        if (fit([lines.join(" ")])) {
+          tagLines = [lines.join(" ")];
+        } else if (lines.length === 2 && fit(lines)) {
+          // Wide tag won't fit on one line — stack "TAKEN OUT" / "BY X".
+          tagLines = lines;
+        } else if (compactText && fit([compactText])) {
+          tagLines = [compactText];
+        }
+        if (!tagLines) continue;
+
+        const cx = x1 + boxW / 2;
+        const cy = yTop + boxH / 2;
+        const px = cx - pillW / 2;
+        const py = cy - pillH / 2;
+        // Avoid a pile-up when several boxes overlap: only the first tag is kept.
+        if (placed.some((r) => px < r.x2 && px + pillW > r.x1 && py < r.y2 && py + pillH > r.y1)) continue;
+        placed.push({ x1: px, y1: py, x2: px + pillW, y2: py + pillH });
+
+        const bg = z.border ?? z.color;
+        const fg = contrastTextColor(bg);
+        ctx.save();
+        ctx.globalAlpha = z.filled ? 0.78 : 1;
+        ctx.shadowColor = "rgba(0, 0, 0, 0.7)";
+        ctx.shadowBlur = 5;
+        ctx.shadowOffsetY = 1;
+        ctx.fillStyle = bg;
+        roundedRectPath(ctx, px, py, pillW, pillH, 3.5);
+        ctx.fill();
+        ctx.shadowColor = "transparent";
+        ctx.font = fontFor(fontSize);
+        ctx.fillStyle = fg;
+        const lineStep = fontSize + 3;
+        const firstY = cy - ((tagLines.length - 1) * lineStep) / 2;
+        for (let i = 0; i < tagLines.length; i++) {
+          ctx.fillText(tagLines[i], cx, firstY + i * lineStep + 0.5);
+        }
+        ctx.restore();
+      }
+    }
+    ctx.restore();
+  }
+
   /**
    * Fixed Range Volume Profile, styled after TradingView: a muted histogram box,
    * up/down volume rows (brighter inside the value area), and POC/VAH/VAL lines
@@ -2661,7 +4318,17 @@ export class ChartPane {
         e.preventDefault();
         return;
       }
-      if (this.pending.length || this.brushPts) { this.pending = []; this.brushPts = null; this.brushLastPx = null; this.requestFitAndDraw(); e.preventDefault(); }
+      if (this.pending.length) {
+         if (this.drawTool === "path") {
+           this.commitDrawing("path", this.pending.slice(), undefined, this.pendingLineStyle);
+           this.pathLastTap = null;
+         } else {
+           this.pending = []; this.brushPts = null; this.brushLastPx = null;
+         }
+         this.pending = [];
+         this.requestFitAndDraw();
+         e.preventDefault();
+       }
       return;
     }
     if (e.button !== 0) return;
@@ -2696,6 +4363,13 @@ export class ChartPane {
     const fibHandle = this.pickFibShapeHandle(e);
     if (fibHandle) {
       this.shapeDrag = fibHandle;
+      try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
+      e.preventDefault();
+      return;
+    }
+    const pathHandle = this.pickPathShapeHandle(e);
+    if (pathHandle) {
+      this.shapeDrag = pathHandle;
       try { this.canvas.setPointerCapture(e.pointerId); } catch { /* noop */ }
       e.preventDefault();
       return;
@@ -2863,6 +4537,39 @@ export class ChartPane {
             startX: x,
             minX: Math.max(d.left + 12, Math.min(d.timeToX(s.a.t), d.timeToX(s.b.t)) + 12),
             orig: [{ ...s.a }, { ...s.b }],
+          };
+        }
+      }
+    }
+    return null;
+  }
+
+  private pickPathShapeHandle(e: PointerEvent): {
+    kind: `path-${number}`;
+    id: string;
+    startX: number;
+    orig: Anchor[];
+  } | null {
+    if (!this.geom) return null;
+    const d = this.buildDrawCtx(this.ctx, this.geom);
+    const rect = this.canvas.getBoundingClientRect();
+    const x = e.clientX - rect.left;
+    const y = e.clientY - rect.top;
+    const touch = e.pointerType === "touch" || e.pointerType === "pen";
+    const tolerance = touch ? 26 : 10;
+    for (let i = this.shapes.length - 1; i >= 0; i--) {
+      const s = this.shapes[i];
+      if (s.locked || s.kind !== "path") continue;
+      const pts = s.pts?.length ? s.pts : [s.a, ...(s.b ? [s.b] : [])];
+      for (let j = 0; j < pts.length; j++) {
+        const px = d.timeToX(pts[j].t);
+        const py = d.priceToY(pts[j].p);
+        if (Math.hypot(x - px, y - py) <= tolerance) {
+          return {
+            kind: `path-${j}`,
+            id: s.id,
+            startX: x,
+            orig: pts.map(a => ({ ...a })),
           };
         }
       }
@@ -3180,6 +4887,22 @@ export class ChartPane {
             s.b = b;
             s.pts = [a, b];
           }
+        } else if (String(sd.kind).startsWith("path-")) {
+          // drag a path anchor to a new time/price
+          if (this.crosshair.x !== null && this.crosshair.y !== null) {
+            const index = Number(String(sd.kind).slice(5));
+            const tNow = this.timeAtX(this.crosshair.x);
+            const pNow = this.priceAtY(this.crosshair.y);
+            if (tNow !== null && pNow !== null) {
+              const next = sd.orig.map(a => ({ ...a }));
+              if (next[index]) {
+                next[index] = { t: tNow, p: pNow };
+                s.pts = next;
+                s.a = { ...next[0] };
+                if (next.length >= 2) s.b = { ...next[1] };
+              }
+            }
+          }
         } else {
           const p = this.crosshair.y !== null ? this.priceAtY(this.crosshair.y) : pts[0].p;
           const k = sd.kind === "entry" ? 0 : sd.kind === "stop" ? 1 : 2;
@@ -3212,6 +4935,8 @@ export class ChartPane {
         this.canvas.style.cursor = "ew-resize";
       } else if (this.pickGeometryShapeHandle(e)) {
         this.canvas.style.cursor = "nwse-resize";
+      } else if (this.pickPathShapeHandle(e)) {
+        this.canvas.style.cursor = "move";
       } else {
         const fibHandle = this.pickFibShapeHandle(e);
         if (fibHandle) {
@@ -3404,7 +5129,7 @@ export class ChartPane {
     pts: Anchor[],
     text?: string,
     lineStyle?: "solid" | "dashed" | "dotted" | "dashdot",
-  ): void {
+  ): Shape {
     const shape: Shape = {
       id: newShapeId(),
       kind,
@@ -3422,6 +5147,7 @@ export class ChartPane {
     saveShapes(this.symbol, this.timeframe, this.shapes);
     this.cb.onToolDone?.(this.id);
     this.requestFitAndDraw();
+    return shape;
   }
 
   private handleToolPointerDown(e: PointerEvent): void {
@@ -3499,6 +5225,41 @@ export class ChartPane {
         if (v && v.trim()) this.commitDrawing("text", [{ t, p }], v.trim());
         return;
       }
+      case "path": {
+        if (this.pending.length >= 2) {
+          const d = this.buildDrawCtx(this.ctx, this.geom);
+          const firstPx = d.timeToX(this.pending[0].t);
+          const firstPy = d.priceToY(this.pending[0].p);
+          const nearFirst = Math.hypot(x - firstPx, y - firstPy) <= 28;
+          if (nearFirst) {
+            this.commitDrawing("path", this.pending.slice(), undefined, this.pendingLineStyle);
+            this.pending = [];
+            this.pathLastTap = null;
+            e.preventDefault();
+            this.requestFitAndDraw();
+            return;
+          }
+        }
+        const now = Date.now();
+        const lastTap = this.pathLastTap;
+        const d = this.buildDrawCtx(this.ctx, this.geom);
+        const lastX = d.timeToX(lastTap?.t ?? t);
+        const lastY = d.priceToY(lastTap?.p ?? p);
+        const isDoubleTap = lastTap !== null
+          && now - lastTap.at < 420
+          && Math.hypot(x - lastX, y - lastY) <= 36;
+        if (isDoubleTap && this.pending.length >= 2) {
+          this.commitDrawing("path", this.pending.slice(), undefined, this.pendingLineStyle);
+          this.pending = [];
+          this.pathLastTap = null;
+          this.requestFitAndDraw();
+          return;
+        }
+        this.pending.push({ t, p });
+        this.pathLastTap = { t, p, at: now };
+        this.requestFitAndDraw();
+        return;
+      }
       default: {
         if (this.drawTool === "rect" && this.pending.length === 0
           && (e.pointerType === "touch" || e.pointerType === "pen")) {
@@ -3510,7 +5271,16 @@ export class ChartPane {
         if (this.pending.length < need) { this.requestFitAndDraw(); return; }
         const pts = this.pending.slice();
         this.pending = [];
-        this.commitDrawing(this.drawTool, pts, undefined, lineStyle);
+        const placed = this.commitDrawing(this.drawTool, pts, undefined, lineStyle);
+        // A finished Long/Short R:R on a tradeable USD pair opens its action panel
+        // right away so the "Execute BUY/SELL on IBKR" button is one click away.
+        if (placed.kind === "position") {
+          // R:R drawings on FX pairs and US stocks open their action panel right away:
+          // tradeable symbols get the Execute button, others explain why IBKR execution is unavailable.
+          if (fxPairParts(this.symbol) || ibExecSymbol(this.symbol)) {
+            this.openShapeProperties(placed, e.clientX, e.clientY);
+          }
+        }
       }
     }
   }
@@ -3641,6 +5411,7 @@ export class ChartPane {
   /** Switch this pane to another timeframe without recreating it. */
   setTimeframe(tf: Timeframe): void {
     if (tf === this.timeframe) return;
+    if (this.replay) this.clearReplayState();
     this.timeframe = tf;
     this.tfSelect.value = tf;
     this.shapes = listShapes(this.symbol, this.timeframe);
@@ -3654,10 +5425,15 @@ export class ChartPane {
   setSymbol(symbol: string): void {
     const s = symbol.trim().toUpperCase();
     if (!s || s === this.symbol) return;
+    if (this.replay) this.clearReplayState();
     this.symbol = s;
     this.symbolEl.textContent = s;
+    this.renderIbStrip();
     this.matrixMode = isMatrixSymbol(s);
     this.syncMatrixBtn();
+    this.closeCandleColorPanel();
+    this.candleColors = candleColorOverride(s);
+    this.syncCandleColorBtn();
     this.cb.onMatrixChanged?.(this.id);
     this.updateFsBadge();
     this.shapes = listShapes(s, this.timeframe);
@@ -3668,6 +5444,7 @@ export class ChartPane {
     const indState = this.readIndicatorState();
     this.activeIds = indState.ids;
     this.paramsById = indState.params;
+    this.hiddenIds = indState.hidden;
     this.closeIndicatorSettings();
     this.renderLegend();
     this.lastError = null;
@@ -3678,7 +5455,34 @@ export class ChartPane {
     void this.load();
   }
 
+  private onCanvasKeyDown = (e: KeyboardEvent): void => {
+    if (this.replay && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === "ArrowRight") { e.preventDefault(); this.onReplayAction(e.shiftKey ? "fwd10" : "fwd1"); return; }
+      if (e.key === "ArrowLeft") { e.preventDefault(); this.onReplayAction(e.shiftKey ? "back10" : "back1"); return; }
+      if (e.key === " ") { e.preventDefault(); this.onReplayAction("play"); return; }
+    }
+    if (e.key === "Enter" && this.drawTool === "path" && this.pending.length >= 2) {
+      this.commitDrawing("path", this.pending.slice(), undefined, this.pendingLineStyle);
+      this.pending = [];
+      this.pathLastTap = null;
+      e.preventDefault();
+      this.requestFitAndDraw();
+    } else if (e.key === "Escape" && this.pending.length) {
+      this.pending = [];
+      this.pathLastTap = null;
+      e.preventDefault();
+      this.requestFitAndDraw();
+    }
+  };
+
   onDoubleClick = (): void => {
+    if (this.drawTool === "path" && this.pending.length >= 2) {
+      this.commitDrawing("path", this.pending.slice(), undefined, this.pendingLineStyle);
+      this.pending = [];
+      this.pathLastTap = null;
+      this.requestFitAndDraw();
+      return;
+    }
     this.visibleBars = this.defaultVisibleBars;
     this.offsetBars = 0;
     this.futureBars = DEFAULT_FUTURE_BARS;
@@ -3699,6 +5503,7 @@ export class ChartPane {
    *  candle row itself (boundaryAfter(last.t)) — never from an unrelated
    *  wall-clock bucket — plus the real milliseconds remaining until it closes. */
   private candleCountdown(): { o: number; c: number; remain: number } | null {
+    if (this.replay) return null; // replay bars are historical — no live candle countdown
     const last = this.candles[this.candles.length - 1];
     if (!last) return null;
     const dur = timeframeMs(this.timeframe);
@@ -3719,6 +5524,10 @@ export class ChartPane {
 
   /** TradingView-style countdown to the close of the current candle. */
   private updateCountdown(): void {
+    if (this.replay) {
+      if (this.countdownEl.textContent) this.countdownEl.textContent = "";
+      return;
+    }
     const b = this.candleCountdown();
     if (!b) { this.countdownEl.textContent = ""; this.requestFitAndDraw(); return; }
     const remain = b.remain;
@@ -3747,11 +5556,15 @@ export class ChartPane {
     window.removeEventListener(FAV_EVENT, this.onFavoritesChanged);
     window.removeEventListener(SHAPES_EVENT, this.onShapesChanged);
     window.removeEventListener(TZ_EVENT, this.onTimezoneChanged);
+    window.removeEventListener(IB_ORDERS_EVENT, this.onIbOrdersChanged);
+    window.removeEventListener(CANDLE_COLORS_EVENT, this.onCandleColorsChanged);
     this.closeIndicatorPanel();
     this.closeIndicatorSettings();
+    this.closeCandleColorPanel();
     this.closeLiveFeed();
     this.stopYahooPoll();
     this.stopIbPoll();
+    this.clearReplayState();
     if (this.countdownTimer !== null) { window.clearInterval(this.countdownTimer); this.countdownTimer = null; }
     try { this.resizeObs?.disconnect(); } catch { /* noop */ }
     this.wrap.remove();
@@ -3812,10 +5625,80 @@ function boundaryStart(tf: Timeframe, t: number): number {
 function nextCloseAt(tf: Timeframe, now: number): number {
   return nextBoundaryAfter(tf, now);
 }
+/** Tag text for indicator boxes: short codes for OB, full breakout wording. */
+function zoneLabelLines(label: string): string[] {
+  switch (label) {
+    case "BULLISH ORDER BLOCK": return ["BULL OB"];
+    case "BEARISH ORDER BLOCK": return ["BEAR OB"];
+  }
+  // Session breakout boxes: which session level was taken out, and by whom.
+  const breakout = /^(Asian|London|NY|Daily) (High|Low) Taken Out(?: by (Asian|London|NY))?$/.exec(label);
+  if (breakout) {
+    const level = `${breakout[1].toUpperCase()} ${breakout[2].toUpperCase()} TAKEN OUT`;
+    return breakout[3] ? [level, `BY ${breakout[3].toUpperCase()}`] : [level];
+  }
+  return [label];
+}
+
+/** Narrow-band fallback for long session tags: "LONDON LOW T/O NY". */
+function zoneLabelCompact(label: string): string | null {
+  const breakout = /^(Asian|London|NY|Daily) (High|Low) Taken Out(?: by (Asian|London|NY))?$/.exec(label);
+  if (!breakout) return null;
+  const level = `${breakout[1].toUpperCase()} ${breakout[2].toUpperCase()}`;
+  return breakout[3] ? `${level} T/O ${breakout[3].toUpperCase()}` : level;
+}
+
+/** Perceived brightness of a CSS color (0..255) for readable tag text. */
+function colorLuminance(color: string): number {
+  const s = color.trim();
+  const hex = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(s);
+  let r = 0, g = 0, b = 0;
+  if (hex) {
+    const h = hex[1];
+    if (h.length === 3) {
+      r = parseInt(h[0] + h[0], 16);
+      g = parseInt(h[1] + h[1], 16);
+      b = parseInt(h[2] + h[2], 16);
+    } else {
+      r = parseInt(h.slice(0, 2), 16);
+      g = parseInt(h.slice(2, 4), 16);
+      b = parseInt(h.slice(4, 6), 16);
+    }
+  } else {
+    const m = /rgba?\(([^)]+)\)/i.exec(s);
+    if (m) {
+      const parts = m[1].split(",").map((v) => Number(v.trim()));
+      r = Number.isFinite(parts[0]) ? parts[0] : 0;
+      g = Number.isFinite(parts[1]) ? parts[1] : 0;
+      b = Number.isFinite(parts[2]) ? parts[2] : 0;
+    }
+  }
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+}
+
+/** Black or white — whichever reads better on the given background. */
+function contrastTextColor(background: string): string {
+  return colorLuminance(background) > 150 ? "#0b0e14" : "#ffffff";
+}
+
+function roundedRectPath(
+  ctx: CanvasRenderingContext2D,
+  x: number, y: number, w: number, h: number, r: number,
+): void {
+  const rr = Math.max(0, Math.min(r, w / 2, h / 2));
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
 function fmtPrice(v: number): string {
   if (!Number.isFinite(v)) return "—";
   const abs = Math.abs(v);
-  if (abs >= 1000) return v.toFixed(2);
+  if (abs >= 1000) return v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
   if (abs >= 100) return v.toFixed(2);
   if (abs >= 10) return v.toFixed(3);
   if (abs >= 1) return v.toFixed(4);

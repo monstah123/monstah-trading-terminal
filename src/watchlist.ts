@@ -7,7 +7,7 @@
 // commodities; stocks use IB's delayed feed, polled every 10s via local proxy.
 // ────────────────────────────────────────────────────────────────────────────
 
-import { SYMBOL_GROUPS } from "./constants.js";
+import { SYMBOL_GROUPS, toYahooTicker } from "./constants.js";
 import { isBinanceSymbol, isIbSymbol } from "./feed.js";
 
 interface Quote { price: number; changePct?: number; delayed?: boolean; stale?: boolean }
@@ -18,14 +18,15 @@ const LS_OPEN = "multi-chart:watchlist:v1";
 const LS_ENTRIES = "multi-chart:watchlist:symbols:v1";
 const POLL_MS = 10_000;
 const MAX_ENTRIES = 300;
-const SYMBOL_RE = /^[A-Z0-9.^=_-]{1,32}$/;
+// Allows TradingView exchange tickers (SP:US30) alongside Yahoo/IB/Binance ones.
+const SYMBOL_RE = /^[A-Z0-9.^=_-]{1,32}$|^[A-Z]{2,4}:[A-Z0-9.^!]{1,24}$/;
 
 function defaultEntries(): Entry[] {
   return SYMBOL_GROUPS.flatMap((g) => g.symbols.map((symbol) => ({ symbol, group: g.group })));
 }
 
 function normalizeSymbol(raw: string): string {
-  return raw.trim().toUpperCase().replace(/[^A-Z0-9.^=_-]/g, "");
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9.^=_:-]/g, "");
 }
 
 function fmtQuote(p: number): string {
@@ -269,18 +270,34 @@ export function initWatchlist(opts: {
     // FX and US stock symbols use IB only; the server must not substitute Yahoo.
     const ib = symbols.filter((s) => !isBinanceSymbol(s) && isIbSymbol(s));
     const ibSet = new Set(ib);
-    const yahoo = symbols.filter((s) => !isBinanceSymbol(s) && !ibSet.has(s));
+    const yahooOrig = symbols.filter((s) => !isBinanceSymbol(s) && !ibSet.has(s));
+    // Translate TV tickers (SP:US30) → Yahoo tickers (^DJI) for the request,
+    // but keep original symbol to key the response back.
+    const yahoo = yahooOrig.map((s) => toYahooTicker(s));
     const url = `/api/quotes?binance=${encodeURIComponent(binance.join(","))}&ib=${encodeURIComponent(ib.join(","))}&yahoo=${encodeURIComponent(yahoo.join(","))}`;
-    console.log('[Watchlist] Fetching quotes for:', { binance, ib, yahoo, url });
+    console.log('[Watchlist] Fetching quotes for:', { binance, ib, yahoo, yahooOrig, url });
     try {
       const r = await fetch(url, { cache: "no-store" });
       console.log('[Watchlist] Response status:', r.status);
       if (!r.ok) return;
       const j = (await r.json()) as { quotes?: Record<string, Quote> };
       console.log('[Watchlist] Quotes received:', j.quotes);
+      // Map response keys (Yahoo tickers) back to original symbols.
+      for (let i = 0; i < yahooOrig.length; i++) {
+        const orig = yahooOrig[i];
+        const yKey = yahoo[i];
+        const q = j.quotes?.[yKey];
+        if (q) {
+          lastQuotes.set(orig, q);
+          applyQuote(orig, q);
+        }
+      }
+      // Binance/IB are returned keyed by their original symbol already.
       for (const [sym, q] of Object.entries(j.quotes ?? {})) {
-        lastQuotes.set(sym, q);
-        applyQuote(sym, q);
+        if (!yahoo.includes(sym)) {
+          lastQuotes.set(sym, q);
+          applyQuote(sym, q);
+        }
       }
       markOpen();
     } catch (e) { console.warn('[Watchlist] Fetch error:', e); }

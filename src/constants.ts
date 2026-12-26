@@ -36,10 +36,43 @@ export const SYMBOL_GROUPS: { group: string; symbols: string[] }[] = [
   { group: "Crypto pairs (Binance)", symbols: ["SOLBTC","BNBBTC","ETHBTC"] },
   { group: "Stocks — IB delayed", symbols: ["AAPL","MSFT","NVDA","TSLA","AMZN","GOOG","META","IBM","ORCL","AMD"] },
   { group: "ETFs — IB delayed", symbols: ["SPY","QQQ","DIA","IWM","ARKK","VOO","GLD","SLV"] },
-  { group: "Indices — Yahoo delayed", symbols: ["^GSPC","^DJI","^IXIC","^RUT","^VIX"] },
+  { group: "Indices — Yahoo delayed", symbols: ["^GSPC","^NDX","^US30","^DJI","^IXIC","^RUT","^VIX"] },
+  { group: "Indices — TradingView tickers", symbols: ["SP:SPX","SP:NQ","SP:US30","TVC:DJI","TVC:IXIC","TVC:RUT","TVC:VIX"] },
   { group: "FX — IB live", symbols: ["EURUSD=X","GBPUSD=X","USDJPY=X","AUDUSD=X","USDCAD=X","NZDUSD=X"] },
   { group: "Commodities — Yahoo delayed", symbols: ["GC=F","CL=F","SI=F","NG=F"] },
 ];
+
+/**
+ * TradingView-style exchange tickers → the Yahoo ticker that carries the
+ * same instrument. Yahoo has no ^US30/US30 feed, so SP:US30 resolves to the
+ * Dow Jones Industrial Average (^DJI) — they track the same index.
+ */
+export const TV_TICKER_TO_YAHOO: Record<string, string> = {
+  "SP:SPX": "^GSPC",
+  "SP:NQ": "^NDX",
+  "SP:US30": "^DJI",
+  "TVC:DJI": "^DJI",
+  "TVC:IXIC": "^IXIC",
+  "TVC:RUT": "^RUT",
+  "TVC:VIX": "^VIX",
+};
+
+/** Native Yahoo ticker → TradingView exchange ticker (used by the TV pane). */
+export const YAHOO_TO_TV_TICKER: Record<string, string> = {
+  "^GSPC": "SP:SPX",
+  "^NDX": "SP:NQ",
+  "^US30": "SP:US30",
+  "^DJI": "TVC:DJI",
+  "^IXIC": "TVC:IXIC",
+  "^RUT": "TVC:RUT",
+  "^VIX": "TVC:VIX",
+};
+
+/** Resolve any accepted spelling of an index to its Yahoo ticker. */
+export function toYahooTicker(raw: string): string {
+  const s = raw.trim().toUpperCase();
+  return TV_TICKER_TO_YAHOO[s] ?? s;
+}
 
 export const INDICATOR_COLORS = {
   sma10: "#ffd200",

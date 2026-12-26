@@ -202,6 +202,73 @@ export function setMatrixSymbol(symbol: string, on: boolean): void {
   try { localStorage.setItem(MATRIX_KEY, JSON.stringify([...set])); } catch { /* private mode */ }
 }
 
+// ─── Per-symbol candle color overrides (opt-in; existing themes untouched) ──
+// Stored separately from theme presets so Midnight / Black / Daylight / Matrix
+// palettes stay exactly as defined. A symbol can merge custom up/down candle
+// colors over whichever theme is currently active.
+export interface CandleColorOverride { up: string; down: string }
+
+const CANDLE_COLOR_KEY = "multi-chart:candle-colors:v1";
+const HEX_COLOR_RE = /^#[0-9a-f]{6}$/i;
+/** Fired on window whenever a symbol's custom candle colors change. */
+export const CANDLE_COLORS_EVENT = "multi-chart:candle-colors-changed";
+
+function readCandleOverrides(): Record<string, CandleColorOverride> {
+  try {
+    const raw = localStorage.getItem(CANDLE_COLOR_KEY);
+    const obj: unknown = raw ? JSON.parse(raw) : {};
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return {};
+    const out: Record<string, CandleColorOverride> = {};
+    for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+      const c = v as { up?: unknown; down?: unknown } | null;
+      if (c && typeof c.up === "string" && typeof c.down === "string"
+          && HEX_COLOR_RE.test(c.up) && HEX_COLOR_RE.test(c.down)) {
+        out[k.toUpperCase()] = { up: c.up.toLowerCase(), down: c.down.toLowerCase() };
+      }
+    }
+    return out;
+  } catch { return {}; }
+}
+
+/** Persisted custom candle colors for one symbol, or null when using theme defaults. */
+export function candleColorOverride(symbol: string): CandleColorOverride | null {
+  return readCandleOverrides()[String(symbol || "").trim().toUpperCase()] ?? null;
+}
+
+/** Save (or clear with null) custom candle colors for one symbol. */
+export function setCandleColorOverride(symbol: string, colors: CandleColorOverride | null): void {
+  const key = String(symbol || "").trim().toUpperCase();
+  if (!key) return;
+  const all = readCandleOverrides();
+  if (colors && HEX_COLOR_RE.test(colors.up) && HEX_COLOR_RE.test(colors.down)) {
+    all[key] = { up: colors.up.toLowerCase(), down: colors.down.toLowerCase() };
+  } else {
+    delete all[key];
+  }
+  try { localStorage.setItem(CANDLE_COLOR_KEY, JSON.stringify(all)); } catch { /* private mode */ }
+  try { window.dispatchEvent(new Event(CANDLE_COLORS_EVENT)); } catch { /* ignore */ }
+}
+
+/** Hex (#rrggbb) to rgba() with the given alpha; returns the input unchanged if not hex. */
+function hexToRgba(hex: string, alpha: number): string {
+  const m = /^#([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})$/i.exec(hex.trim());
+  if (!m) return hex;
+  const r = parseInt(m[1], 16), g = parseInt(m[2], 16), b = parseInt(m[3], 16);
+  return `rgba(${r},${g},${b},${alpha})`;
+}
+
+/** Return the active theme palette with optional candle up/down colors merged in. */
+export function withCandleOverride(base: CanvasPalette, ov: CandleColorOverride | null): CanvasPalette {
+  if (!ov) return base;
+  return {
+    ...base,
+    up: ov.up,
+    down: ov.down,
+    upFill: hexToRgba(ov.up, 0.9),
+    downFill: hexToRgba(ov.down, 0.9),
+  };
+}
+
 export function setTheme(id: ThemeId): void {
   current = id;
   document.body.dataset.theme = id;

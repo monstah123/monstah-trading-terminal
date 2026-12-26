@@ -41,3 +41,4 @@ BLUEPRINT-watchlist-and-market-data.md
 *.bak
 *.orig
 scratch/
+.ib-history-cache/
